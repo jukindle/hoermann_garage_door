@@ -1,0 +1,7 @@
+.pio/
+__pycache__/
+*.pyc
+bench_results.json
+secrets.yaml
+.esphome/
+.vscode/

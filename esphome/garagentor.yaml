@@ -1,0 +1,77 @@
+# Garagentor: read-only ESPHome config for the two-MCU setup.
+# The ESP32 only listens to the bus MCU (Pico). No cover, no buttons: Home
+# Assistant cannot even try to send a command.
+#
+# Compile only:   esphome compile esphome/garagentor.yaml
+# Do NOT upload to the production device before the Pico is installed.
+esphome:
+  name: garagentor
+  friendly_name: Garagentor
+
+external_components:
+  - source: github://14yannick/hoermann_door
+    refresh: 0s
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret garagentor_api_key
+
+ota:
+  - platform: esphome
+    password: !secret garagentor_ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+captive_portal:
+
+# GPIO22 <- Pico GP4 (through 1 kOhm).
+# GPIO19 is required by the component but has no wire in the read-only install.
+uart:
+  id: uart_bus
+  rx_pin: GPIO22
+  tx_pin: GPIO19
+  baud_rate: 19200
+
+uapbridge_pic16:
+  id: garage_door_comp
+  uart_id: uart_bus
+  pic16_version: 2
+
+text_sensor:
+  - platform: uapbridge
+    id: tor_status
+    name: "Garagentor Status"
+
+binary_sensor:
+  - platform: uapbridge
+    pic16_com:
+      id: bus_mcu_link
+      name: "Garagentor Bus-MCU Verbindung"
+    relay_state:
+      name: "Garagentor Motor läuft"
+    error_state:
+      name: "Garagentor Fehler"
+    prewarn_state:
+      name: "Garagentor Vorwarnung"
+
+  # The upstream component keeps the last door state forever when the Pico
+  # stops sending (bus dead). So the door sensor goes "unknown" as soon as the
+  # link sensor is off, instead of showing a stale "closed".
+  - platform: template
+    name: "Garagentor"
+    device_class: garage_door
+    lambda: |-
+      if (!id(bus_mcu_link).state) return {};
+      std::string s = id(tor_status).state;
+      if (s.empty() || s == "unknown") return {};
+      return s != "Closed";
