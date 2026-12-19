@@ -23,7 +23,7 @@ Here the first processor core of the Pico does nothing but the bus. The second c
 ## Status
 
 - **Reading works** and runs on a real door (SupraMatic-type series 3 drive): Opening, Open, Closing, Closed, error and pre-warning arrive in Home Assistant.
-- **Open and close by signed command: written and tested on the PC, not yet on the chip.** 55 tests on the PC pass, including one that runs the ESPHome component against the Pico's protocol code. Nothing of it has run on a Pico or against a drive yet. It stays switched off until you add keys and a wire. See [Open and close from a phone](#open-and-close-from-a-phone).
+- **Open and close by signed command works on the same door** since 2026-12-19: a phone opened and closed it through Home Assistant, and the drive reported no error. The timing of the bus replies while a signature is checked has not been measured yet. 56 tests on the PC pass, including one that runs the ESPHome component against the Pico's protocol code. It stays switched off until you add keys and a wire. See [Open and close from a phone](#open-and-close-from-a-phone).
 - **Not for series 4 drives.** They use a different protocol (HCP2).
 
 ## What you need
@@ -81,7 +81,7 @@ The firmware is a [PlatformIO](https://platformio.org/) project on the Arduino-P
 pip install platformio
 git clone https://github.com/jukindle/hoermann_garage_door.git
 cd hoermann_garage_door
-pio test -e native          # optional: 55 tests on the PC
+pio test -e native          # optional: 56 tests on the PC
 pio run -e pico_release     # build
 ```
 
@@ -202,7 +202,9 @@ To take a phone out (lost, sold): `tools/keys.py remove <slot>` and flash the Pi
 ### Before you rely on it
 
 > [!WARNING]
-> This part has not run on hardware yet. Bench-test it first ([docs/development.md](docs/development.md)): the bench tool checks signed commands on the chip and measures whether the replies to the drive stay on time while a signature is being checked. A moving garage door can hurt people; open and close it from where you can see it until you trust the installation.
+> This part has run on one door, for one day. The bench test that measures whether the replies to the drive stay on time while a signature is being checked has not been run ([docs/development.md](docs/development.md)). A moving garage door can hurt people; open and close it from where you can see it until you trust the installation.
+
+Two things to expect: taking the Pico off the bus (for flashing) makes the drive show error 7 until the door has been moved once. And a "close" while the door is opening only stops it; a second "close" closes it.
 
 ## Repository layout
 

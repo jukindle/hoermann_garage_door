@@ -6,7 +6,7 @@ Firmware for a Raspberry Pi Pico W (RP2040) that sits between a Hörmann garage 
 
 **Status (2026-11-15): release build flashed and running on the real door, read-only wiring** (GP0/GP1 on the RS485 adapter, GP4 to ESP32 GPIO22; GP5 and `CMD_EN` open). The ESP32 runs `esphome/garagentor.yaml` and reported full door cycles to Home Assistant: Opening, Open, Closing, Closed. The loopback bench tiers 2 to 4 were skipped; the real drive was the test signal instead (see "Real door, first run").
 
-**Signed commands (2026-12-18): written, tested on the PC only.** Open and close now need the signature of a phone whose public key is compiled into the firmware; the unsigned command path is gone. The board on the door still runs the firmware of 2026-11-15. Nothing in the section [Signed commands](#signed-commands) has run on a Pico yet.
+**Signed commands (2026-12-19): release build on the real door, first commands from a phone accepted.** Open and close need the signature of a phone whose public key is compiled into the firmware; the unsigned command path is gone. The bench tiers for it were skipped again; see "Real door, signed commands". Not measured: the bus reply timing while a signature is checked.
 
 The radio of the Pico W is never used: the project is built for the plain `pico` board (no wireless driver is linked), and the firmware drives the wireless chip's power-enable pin (GP23) low at start-up.
 
@@ -153,7 +153,7 @@ The `uapbridge_pic16` component is replaced by `garagentor_pico` in this reposit
 
 | ID | Test | Result |
 | --- | --- | --- |
-| Tier 1 | Host tests, `pio test -e native` | **Pass (2026-12-18).** 55 tests in three programs. `test_hcp1` (38): the bus vectors as before, and for signed commands: both phones open and close, wrong key, wrong command, flipped bits, replay, expiry at 30 s ± 3 ms, newer challenge replaces older, verifier busy or stuck, jumper opened at every stage, drive silent, all 256 unsigned upstream commands ignored, 1 million random bytes with a verifier that accepts everything, 400 good frames with one byte changed. `test_auth` (11): SHA-256 and signatures against Python and OpenSSL, every single-bit flip of a signature and of a key, degenerate signatures, nonce source, health check. `test_link` (6): the ESPHome component's source wired to the controller, a phone signing on top |
+| Tier 1 | Host tests, `pio test -e native` | **Pass (2026-12-19).** 56 tests in three programs. `test_hcp1` (38): the bus vectors as before, and for signed commands: both phones open and close, wrong key, wrong command, flipped bits, replay, expiry at 30 s ± 3 ms, newer challenge replaces older, verifier busy or stuck, jumper opened at every stage, drive silent, all 256 unsigned upstream commands ignored, 1 million random bytes with a verifier that accepts everything, 400 good frames with one byte changed. `test_auth` (11): SHA-256 and signatures against Python and OpenSSL, every single-bit flip of a signature and of a key, degenerate signatures, nonce source, health check. `test_link` (7): the ESPHome component's source wired to the controller, a phone signing on top, the link sensor with a clock that ticks between calls |
 | Build | `-Wall -Wextra` | **Pass.** No warnings in project code, both builds |
 | Tier 2 | Bus side, loopback bench | **Skipped.** Partly replaced by the real-door run below |
 | Tier 3 | ESP link, loopback bench | **Not run.** `bench.py` was rewritten for signed commands on 2026-12-18 (3.4 to 3.11) without a board at hand; expect to debug the tool on its first run. The command path has never been exercised on the chip |
@@ -224,6 +224,20 @@ Checked against a local clone. Every constant, frame layout, CRC, checksum, acti
 | Gap inside an ESP frame | No timeout | 20 ms resets the parser |
 | ESP side, link loss | `uapbridge_pic16` reports the link down after 60 s without a frame, but keeps the last door state text | Same component, unchanged; the YAML works around it |
 
+### Real door, signed commands (2026-12-19)
+
+Release build with one phone key and `USE_CMD_JUMPER=0`, wire ESP32 GPIO19 to GP5 added, ESP32 on ESPHome 2026.12.1 with the component from this repository. Observed through Home Assistant, nothing measured on the pins.
+
+| What | Result |
+| --- | --- |
+| Challenge request through Home Assistant | Answered with a nonce, lifetime 30 s. So core 1 starts in the release build, the oscillator bits pass the health check, and the ESP link works in both directions |
+| Signed commands from a phone (Android keystore, through Nabu Casa) | Three sent, three answered `ok`: open, close, close. The door started moving less than a second after the call |
+| Drive during and after the commands | No error bit, status frames once a second throughout |
+| `close` while the door is opening | The drive stops. A second `close` closes it |
+| Pico off the bus for flashing | The drive shows error 7 and keeps its error bit until the next door movement |
+
+**Bug found in this run, fixed and confirmed on the door:** the link sensor of the ESPHome component went off and on with every status frame. The timeout check compared a time read at the top of `loop()` with the time of the last frame, which is read later; when the millisecond ticked in between, the unsigned difference wrapped. The comparison is signed now, the clock of the test stub moves on between two calls, and `test_link` has a test for it. It is the same kind of mistake as the one found on 2026-11-15 in the Pico's main loop.
+
 ## Checked on the door
 
 - **Reply delay.** 3 ms (from the PIC16 firmware) is accepted by the drive: 607 of 607 requests answered, no bus error.
@@ -233,13 +247,16 @@ Checked against a local clone. Every constant, frame layout, CRC, checksum, acti
 
 ## Not tested on the chip
 
-- Everything about signed commands: core 1 starting in the release build, the mailboxes between the cores, the oscillator as a random source, micro-ecc's Thumb assembly on the RP2040, the time one verification takes, the ESP link in the direction ESP to Pico, the jumper.
+- The time one signature verification takes on the RP2040, and the quality of the oscillator bits beyond "the health check accepts them". That signed commands work at all was seen on the door on 2026-12-19.
+- The jumper option (`USE_CMD_JUMPER=1`): only the bench build has it, and the bench has not run.
 - Whether the replies to the drive stay at 3.0 ms while core 1 verifies. Both cores share the flash cache and the bus; the expectation is a few microseconds of jitter at most, and bench test 4.4 measures it.
 - The rewritten bench tool itself (`Exchange` in `bench.py`, bridge version 2 with the send queue in a timer interrupt).
 - The watchdog reset and the time from reset to the first reply.
 
-## Order of work for the first run on hardware
+## Order of work for the bench run
 
-1. A spare Pico on USB with the five bench wires. `tools/bench.py --make-key`, `tools/flash.sh bench`, then `tools/bench.py --soak-min 1`. Tests 3.5, 3.6 and 4.4 are the ones that matter for this change.
+The first run on hardware went straight to the door on 2026-12-19. The bench run is still worth doing for the timing under load.
+
+1. A Pico on USB with the five bench wires. `tools/bench.py --make-key`, `tools/flash.sh bench`, then `tools/bench.py --soak-min 1`. Tests 3.5, 3.6 and 4.4 are the ones that matter for this change.
 2. Look at the raw oscillator bits once (not built in): if 3.5 reports "not ready", the health check refused them.
-3. Only then: keys of the phones, release build on the door's Pico, wire on GP5, new ESPHome config. First commands with the door in sight.
+3. Then the release build with the phones' keys goes back on the door's Pico.
