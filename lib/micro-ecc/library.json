@@ -1,0 +1,16 @@
+{
+  "name": "micro-ecc",
+  "version": "1.2.0",
+  "description": "ECDSA for small processors (Kenneth MacKay). Vendored copy, see VENDORED.md.",
+  "license": "BSD-2-Clause",
+  "build": {
+    "flags": [
+      "-DuECC_SUPPORTS_secp160r1=0",
+      "-DuECC_SUPPORTS_secp192r1=0",
+      "-DuECC_SUPPORTS_secp224r1=0",
+      "-DuECC_SUPPORTS_secp256k1=0",
+      "-DuECC_SUPPORT_COMPRESSED_POINT=0",
+      "-w"
+    ]
+  }
+}

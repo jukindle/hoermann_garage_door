@@ -3,10 +3,13 @@
 
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <vector>
 
+#include "authcrypto.h"
 #include "hcp1.h"
+#include "uECC.h"
 
 using namespace hcp1;
 
@@ -38,15 +41,105 @@ static uint8_t oracle_crc(const uint8_t* p, size_t n) {
 }
 
 // ---------------------------------------------------------------------------
-// Small harness around Controller: feeds bytes, collects replies like main.cpp.
+// Two phones for the tests: key pairs made once per run with micro-ecc.
 typedef std::vector<uint8_t> Bytes;
 
+struct TestKeys {
+  uint8_t priv[2][32];
+  uint8_t pub[2][PUBKEY_LEN];
+  TestKeys() {
+    for (int i = 0; i < 2; i++) TEST_ASSERT_EQUAL(1, uECC_make_key(pub[i], priv[i], uECC_secp256r1()));
+  }
+};
+static const TestKeys& keys() {
+  static TestKeys k;
+  return k;
+}
+
+// What a phone does: sign "tag nonce command key_slot" with its private key.
+// "signer" is the phone that signs, "key_slot" the slot it claims.
+static Bytes sign_command(int signer, const Bytes& nonce, uint8_t command, uint8_t key_slot) {
+  uint8_t msg[SIGNED_MSG_LEN], hash[authcrypto::SHA256_LEN], sig[SIG_LEN];
+  authcrypto::build_signed_message(nonce.data(), command, key_slot, msg);
+  authcrypto::sha256(msg, sizeof msg, hash);
+  TEST_ASSERT_EQUAL(1, uECC_sign(keys().priv[signer], hash, sizeof hash, sig, uECC_secp256r1()));
+  return Bytes(sig, sig + SIG_LEN);
+}
+
+static Bytes esp_frame(uint8_t cmd, const Bytes& data) {
+  Bytes f = {0x55, cmd, (uint8_t)data.size()};
+  f.insert(f.end(), data.begin(), data.end());
+  uint8_t sum = 0;
+  for (uint8_t x : f) sum = (uint8_t)(sum + x);
+  f.push_back(sum);
+  return f;
+}
+static Bytes challenge_request() { return esp_frame(ESP_CMD_CHALLENGE, {}); }
+static Bytes signed_frame(const Bytes& nonce, uint8_t key_slot, uint8_t command, const Bytes& sig) {
+  Bytes d = nonce;
+  d.push_back(key_slot);
+  d.push_back(command);
+  d.insert(d.end(), sig.begin(), sig.end());
+  return esp_frame(ESP_CMD_SIGNED, d);
+}
+
+// Stands in for core 1: nonces from a counter, real signature checks against
+// the two test keys, verdict available "verify_us" after the job was handed over.
+struct FakeCrypto final : CryptoPort {
+  uint64_t now = 0;
+  uint64_t verify_us = 300000;
+  bool nonce_ready = true;
+  bool stuck = false;        // never delivers a verdict
+  bool always_valid = false; // for the fuzz tests: the worst possible verifier
+  uint32_t counter = 0;
+  unsigned nonces_taken = 0, jobs = 0;
+  bool job_active = false;
+  bool job_stuck = false;
+  uint64_t done_at = 0;
+  Verdict verdict = Verdict::Pending;
+
+  bool finished() const { return !job_active || (!job_stuck && now >= done_at); }
+
+  bool take_nonce(uint8_t out[NONCE_LEN]) override {
+    if (!nonce_ready) return false;
+    counter++;
+    for (size_t i = 0; i < NONCE_LEN; i++) out[i] = (uint8_t)(0xA0 + i + counter * 17);
+    memcpy(out, &counter, sizeof counter);
+    nonces_taken++;
+    return true;
+  }
+  bool start_verify(const VerifyJob& job) override {
+    if (!finished()) return false;
+    jobs++;
+    job_active = true;
+    job_stuck = stuck;
+    done_at = now + verify_us;
+    if (always_valid) {
+      verdict = Verdict::Valid;
+    } else if (job.key_slot >= 2) {
+      verdict = Verdict::NoKey;
+    } else {
+      verdict = authcrypto::verify_command(keys().pub[job.key_slot], job) ? Verdict::Valid
+                                                                          : Verdict::Invalid;
+    }
+    return true;
+  }
+  Verdict poll_verify() override {
+    if (!job_active || !finished()) return Verdict::Pending;
+    return verdict;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Small harness around Controller: feeds bytes, collects replies like main.cpp.
 struct Rig {
-  Controller c;
+  std::shared_ptr<FakeCrypto> crypto = std::make_shared<FakeCrypto>();
+  Controller c{crypto.get()};
   uint64_t now = 1000000;
   bool jumper = false;
   std::vector<Bytes> replies;
   std::vector<Bytes> status_frames;
+  std::vector<Bytes> auth_frames;  // challenge and result frames to the ESP
 
   void advance(uint64_t us) {
     // tick in 1 ms steps like a fast main loop
@@ -57,9 +150,14 @@ struct Rig {
     }
   }
   void service() {
+    crypto->now = now;
     c.tick(jumper, now);
-    uint8_t f[ESP_STATUS_FRAME_LEN];
-    if (c.poll_status_frame(now, f)) status_frames.push_back(Bytes(f, f + sizeof f));
+    uint8_t f[ESP_TX_FRAME_MAX];
+    if (c.poll_status_frame(now, f)) {
+      status_frames.push_back(Bytes(f, f + ESP_STATUS_FRAME_LEN));
+    } else if (size_t n = c.poll_auth_frame(f)) {
+      auth_frames.push_back(Bytes(f, f + n));
+    }
   }
   void set_jumper(bool closed) {
     jumper = closed;
@@ -85,11 +183,47 @@ struct Rig {
   void esp(const Bytes& b) {
     for (uint8_t x : b) {
       now += 521;
+      crypto->now = now;
       c.on_esp_byte(x, now);
       service();
     }
   }
   Bytes last_reply() { return replies.empty() ? Bytes() : replies.back(); }
+
+  // --- the phone's side of a signed command
+  // Asks for a challenge. Returns the code byte; the nonce goes to "nonce".
+  int challenge(Bytes* nonce = nullptr) {
+    const size_t before = auth_frames.size();
+    esp(challenge_request());
+    advance(2000);
+    if (auth_frames.size() != before + 1) return -1;
+    const Bytes& f = auth_frames.back();
+    if (f.size() != ESP_CHALLENGE_FRAME_LEN || f[1] != ESP_CMD_CHALLENGE) return -2;
+    if (nonce) *nonce = Bytes(f.begin() + 4, f.begin() + 4 + NONCE_LEN);
+    return f[3];
+  }
+  // Sends a signed frame and waits for the result frame (-1 = none within 5 s).
+  // The bus is kept alive meanwhile unless "keep_bus" is false.
+  int send_signed(const Bytes& frame, bool keep_bus = true) {
+    const size_t before = auth_frames.size();
+    esp(frame);
+    for (int i = 0; i < 50 && auth_frames.size() == before; i++) {
+      advance(100000 - 5 * 521);
+      if (keep_bus) bus(broadcast_frame);
+    }
+    if (auth_frames.size() == before) return -1;
+    const Bytes& f = auth_frames.back();
+    if (f.size() != ESP_RESULT_FRAME_LEN || f[1] != ESP_CMD_SIGNED) return -2;
+    return f[3];
+  }
+  // The whole exchange for an honest phone.
+  int command(uint8_t cmd, int phone = 0) {
+    Bytes nonce;
+    const int code = challenge(&nonce);
+    if (code != 0) return 100 + code;
+    return send_signed(signed_frame(nonce, (uint8_t)phone, cmd, sign_command(phone, nonce, cmd, (uint8_t)phone)));
+  }
+  Bytes broadcast_frame;  // what the drive keeps repeating, set by live_rig()
 };
 
 static Bytes with_crc(Bytes b) {
@@ -105,7 +239,8 @@ static Bytes status_request(uint8_t counter) {
 static Bytes bus_scan(uint8_t counter) {
   return with_crc({0x28, (uint8_t)((counter << 4) | 2), 0x01, 0x80});
 }
-static Bytes esp_cmd(uint8_t action) {
+// Upstream's unsigned command frame. This firmware must ignore it.
+static Bytes legacy_cmd(uint8_t action) {
   return {0x55, 0x01, 0x01, action, (uint8_t)(0x55 + 0x01 + 0x01 + action)};
 }
 static uint16_t reply_word(const Bytes& r) { return (uint16_t)(r[3] | (r[4] << 8)); }
@@ -121,7 +256,8 @@ static uint16_t reply_word(const Bytes& r) { return (uint16_t)(r[3] | (r[4] << 8
 static Rig live_rig(uint16_t status = 0x0002) {
   Rig r;
   r.set_jumper(true);
-  r.bus(broadcast(1, status));
+  r.broadcast_frame = broadcast(1, status);
+  r.bus(r.broadcast_frame);
   return r;
 }
 
@@ -176,27 +312,38 @@ static void test_bus_vectors_scan() {
 
 static void test_bus_vectors_status_request() {
   struct {
-    int action;  // -1 = nothing pending
+    uint16_t word;
     Bytes reply;
   } v[] = {
-      {-1, {0x80, 0xB3, 0x29, 0x00, 0x10, 0x93}},
-      {1, {0x80, 0xB3, 0x29, 0x01, 0x10, 0x86}},   // open
-      {2, {0x80, 0xB3, 0x29, 0x02, 0x10, 0xB9}},   // close
-      {5, {0x80, 0xB3, 0x29, 0x04, 0x10, 0xC7}},   // impulse
-      {4, {0x80, 0xB3, 0x29, 0x08, 0x10, 0x3B}},   // light
-      {3, {0x80, 0xB3, 0x29, 0x10, 0x10, 0xC4}},   // venting
-      {7, {0x80, 0xB3, 0x29, 0xFF, 0x10, 0x44}},   // soft stop (door moving)
-      {0, {0x80, 0xB3, 0x29, 0x00, 0x00, 0xE3}},   // emergency stop
+      {WORD_NONE, {0x80, 0xB3, 0x29, 0x00, 0x10, 0x93}},
+      {WORD_OPEN, {0x80, 0xB3, 0x29, 0x01, 0x10, 0x86}},
+      {WORD_CLOSE, {0x80, 0xB3, 0x29, 0x02, 0x10, 0xB9}},
+      {WORD_IMPULSE, {0x80, 0xB3, 0x29, 0x04, 0x10, 0xC7}},
+      {WORD_LIGHT, {0x80, 0xB3, 0x29, 0x08, 0x10, 0x3B}},
+      {WORD_VENTING, {0x80, 0xB3, 0x29, 0x10, 0x10, 0xC4}},
+      {WORD_SOFT_STOP, {0x80, 0xB3, 0x29, 0xFF, 0x10, 0x44}},
+      {WORD_EMERGENCY_STOP, {0x80, 0xB3, 0x29, 0x00, 0x00, 0xE3}},
   };
   for (auto& t : v) {
-    Rig r = live_rig(0x0040);  // opening, so soft stop is allowed
-    if (t.action >= 0) r.esp(esp_cmd((uint8_t)t.action));
-    r.bus({0x28, 0xA1, 0x20, 0x2E});
-    ASSERT_BYTES(t.reply, r.last_reply());
-    // delivered once: the next reply is "no action" again
-    r.bus({0x28, 0xA1, 0x20, 0x2E});
-    ASSERT_BYTES(Bytes({0x80, 0xB3, 0x29, 0x00, 0x10, 0x93}), r.last_reply());
+    uint8_t out[6];
+    TEST_ASSERT_EQUAL_UINT32(6, build_status_reply(0xA1, t.word, out));
+    ASSERT_BYTES(t.reply, Bytes(out, out + 6));
   }
+  // Through the controller: nothing pending, then a signed open, a signed close.
+  const Bytes none = {0x80, 0xB3, 0x29, 0x00, 0x10, 0x93};
+  Rig r = live_rig(0x0002);
+  r.bus({0x28, 0xA1, 0x20, 0x2E});
+  ASSERT_BYTES(none, r.last_reply());
+  TEST_ASSERT_EQUAL(0, r.command(SIGNED_CMD_OPEN));
+  r.bus({0x28, 0xA1, 0x20, 0x2E});
+  ASSERT_BYTES(v[1].reply, r.last_reply());
+  r.bus({0x28, 0xA1, 0x20, 0x2E});  // delivered once
+  ASSERT_BYTES(none, r.last_reply());
+  TEST_ASSERT_EQUAL(0, r.command(SIGNED_CMD_CLOSE, 1));
+  r.bus({0x28, 0xA1, 0x20, 0x2E});
+  ASSERT_BYTES(v[2].reply, r.last_reply());
+  r.bus({0x28, 0xA1, 0x20, 0x2E});
+  ASSERT_BYTES(none, r.last_reply());
 }
 
 static void test_bus_rejects_bad_frames() {
@@ -309,14 +456,19 @@ static void test_time_slightly_in_the_past() {
   TEST_ASSERT_FALSE(c.poll_status_frame(t + 10, f));
   TEST_ASSERT_EQUAL_UINT64(0, elapsed_us(5, 9));
   TEST_ASSERT_EQUAL_UINT64(4, elapsed_us(9, 5));
-  // a command arriving in such a pass is still accepted and does not expire
-  c.tick(true, t);
-  c.tick(true, t + 60000);
-  for (uint8_t b : broadcast(1, 0x0202)) c.on_bus_byte(b, t += 20000);
-  for (uint8_t b : esp_cmd(1)) c.on_esp_byte(b, t - 25);
-  TEST_ASSERT_TRUE(c.command_pending());
-  c.tick(true, t - 50);
-  TEST_ASSERT_TRUE(c.command_pending());
+  // a command handed to the gate in such a pass is accepted and does not expire
+  CommandGate g;
+  TEST_ASSERT_TRUE(g.submit(1, true, c.bus_alive(t - 25), c.status(), t - 25));
+  g.service(true, t - 50);
+  TEST_ASSERT_TRUE(g.pending());
+  // and a challenge issued "in the future" has not expired
+  FakeCrypto fc;
+  Controller c2(&fc);
+  c2.tick(true, t);
+  c2.tick(true, t + 60000);
+  for (uint8_t b : challenge_request()) c2.on_esp_byte(b, t + 70000);
+  c2.tick(true, t + 60000);
+  TEST_ASSERT_TRUE(c2.challenge_live());
 }
 
 // ------------------------------------------------------- section 6 ESP vectors
@@ -330,37 +482,30 @@ static void test_esp_status_vectors() {
   TEST_ASSERT_EQUAL_HEX8_ARRAY(b, f, 6);
 }
 
-static void test_esp_command_vectors() {
+// Upstream's ESPHome component sends "55 01 01 action chk" to move the door.
+// This firmware has no unsigned command: all 256 of them do nothing, whatever
+// the door is doing and with the jumper closed.
+static void test_legacy_unsigned_commands_are_ignored() {
   const uint8_t chk[8] = {0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E};
-  const uint16_t word[8] = {0x0000, 0x1001, 0x1002, 0x1010, 0x1008, 0x1004, 0x1004, 0x10FF};
-  for (uint8_t a = 0; a < 8; a++) {
-    Bytes frame = {0x55, 0x01, 0x01, a, chk[a]};
-    ASSERT_BYTES(esp_cmd(a), frame);
-    EspDecoder d;
-    EspFrame f;
-    bool done = false;
-    for (size_t i = 0; i < frame.size(); i++) {
-      done = d.push(frame[i], 1000 + i * 521, f);
-      if (i + 1 < frame.size()) TEST_ASSERT_FALSE(done);
+  for (uint8_t a = 0; a < 8; a++) ASSERT_BYTES(Bytes({0x55, 0x01, 0x01, a, chk[a]}), legacy_cmd(a));
+  for (uint16_t status : {0x0002, 0x0001, 0x0040, 0x0060}) {
+    Rig r = live_rig(status);
+    for (int a = 0; a < 256; a++) {
+      r.esp(legacy_cmd((uint8_t)a));
+      TEST_ASSERT_FALSE(r.c.command_pending());
     }
-    TEST_ASSERT_TRUE(done);
-    TEST_ASSERT_EQUAL_HEX8(0x01, f.cmd);
-    TEST_ASSERT_EQUAL_UINT8(1, f.len);
-    TEST_ASSERT_EQUAL_UINT8(a, f.data[0]);
-
-    Rig r = live_rig(0x0060);  // closing, so both soft stops are allowed
-    r.esp(frame);
     r.bus(status_request(2));
-    TEST_ASSERT_EQUAL_HEX16(word[a], reply_word(r.last_reply()));
+    TEST_ASSERT_EQUAL_HEX16(WORD_NONE, reply_word(r.last_reply()));
+    TEST_ASSERT_EQUAL_UINT32(0, r.auth_frames.size());
+    TEST_ASSERT_EQUAL_UINT32(0, r.crypto->jobs);
   }
 }
 
 // ---------------------------------------------------------------- command gate
 static void test_gate_every_action_code() {
   for (int a = 0; a < 256; a++) {
-    Rig r = live_rig(0x0002);  // closed, not moving
-    r.esp(esp_cmd((uint8_t)a));
-    r.bus(status_request(0));
+    CommandGate g;
+    const bool ok = g.submit((uint8_t)a, true, true, 0x0002, 1000);  // closed, not moving
     uint16_t want = WORD_NONE;
     switch (a) {
       case 0: want = 0x0000; break;
@@ -371,7 +516,10 @@ static void test_gate_every_action_code() {
       case 5: want = 0x1004; break;
       default: break;  // 6, 7 ignored while not moving; 8+ unknown
     }
-    TEST_ASSERT_EQUAL_HEX16(want, reply_word(r.last_reply()));
+    TEST_ASSERT_EQUAL(a <= 5, ok);
+    TEST_ASSERT_EQUAL(ok, g.pending());
+    TEST_ASSERT_EQUAL_HEX16(want, g.take(true, 2000));
+    TEST_ASSERT_FALSE(g.pending());
   }
 }
 
@@ -379,40 +527,37 @@ static void test_gate_soft_stop_condition() {
   const uint16_t not_moving[] = {0x0000, 0x0001, 0x0002, 0x0020, 0x0080, 0x0010, 0x010A};
   for (uint16_t s : not_moving) {
     for (uint8_t a = 6; a <= 7; a++) {
-      Rig r = live_rig(s);
-      r.esp(esp_cmd(a));
-      r.bus(status_request(0));
-      TEST_ASSERT_EQUAL_HEX16(WORD_NONE, reply_word(r.last_reply()));
+      CommandGate g;
+      TEST_ASSERT_FALSE(g.submit(a, true, true, s, 1000));
+      TEST_ASSERT_EQUAL_HEX16(WORD_NONE, g.take(true, 2000));
     }
   }
   const uint16_t moving[] = {0x0040, 0x0060, 0x0148, 0x0068};
   for (uint16_t s : moving) {
-    Rig r = live_rig(s);
-    r.esp(esp_cmd(6));
-    r.bus(status_request(0));
-    TEST_ASSERT_EQUAL_HEX16(WORD_IMPULSE, reply_word(r.last_reply()));
-    r.esp(esp_cmd(7));
-    r.bus(status_request(1));
-    TEST_ASSERT_EQUAL_HEX16(WORD_SOFT_STOP, reply_word(r.last_reply()));
+    CommandGate g;
+    TEST_ASSERT_TRUE(g.submit(6, true, true, s, 1000));
+    TEST_ASSERT_EQUAL_HEX16(WORD_IMPULSE, g.take(true, 2000));
+    TEST_ASSERT_TRUE(g.submit(7, true, true, s, 3000));
+    TEST_ASSERT_EQUAL_HEX16(WORD_SOFT_STOP, g.take(true, 4000));
   }
 }
 
 static void test_gate_delivered_once_and_newer_replaces_older() {
   Rig r = live_rig();
-  r.esp(esp_cmd(1));
-  r.esp(esp_cmd(2));  // replaces "open"
+  TEST_ASSERT_EQUAL(0, r.command(SIGNED_CMD_OPEN));
+  TEST_ASSERT_EQUAL(0, r.command(SIGNED_CMD_CLOSE));  // replaces "open"
   r.bus(status_request(0));
   TEST_ASSERT_EQUAL_HEX16(WORD_CLOSE, reply_word(r.last_reply()));
   r.bus(status_request(1));
   TEST_ASSERT_EQUAL_HEX16(WORD_NONE, reply_word(r.last_reply()));
-  // an ignored command does not wipe a pending one
-  r.esp(esp_cmd(1));
-  r.esp(esp_cmd(6));  // soft stop while not moving: ignored
-  r.esp(esp_cmd(99));
+  // a refused command does not wipe a pending one
+  TEST_ASSERT_EQUAL(0, r.command(SIGNED_CMD_OPEN));
+  TEST_ASSERT_EQUAL((int)AuthCode::BadCommand, r.command(5));
+  r.esp(legacy_cmd(2));
   r.bus(status_request(2));
   TEST_ASSERT_EQUAL_HEX16(WORD_OPEN, reply_word(r.last_reply()));
   // a bus scan does not consume the command
-  r.esp(esp_cmd(1));
+  TEST_ASSERT_EQUAL(0, r.command(SIGNED_CMD_OPEN));
   r.bus(bus_scan(3));
   r.bus(status_request(4));
   TEST_ASSERT_EQUAL_HEX16(WORD_OPEN, reply_word(r.last_reply()));
@@ -420,27 +565,20 @@ static void test_gate_delivered_once_and_newer_replaces_older() {
 
 static void test_gate_expiry() {
   {
-    Rig r = live_rig();
-    r.esp(esp_cmd(1));
-    for (int i = 0; i < 19; i++) {  // 1.9 s of broadcasts without a status request
-      r.advance(100000 - 5 * 521);
-      r.bus(broadcast(0, 0x0002));
-    }
-    r.bus(status_request(0));
-    TEST_ASSERT_EQUAL_HEX16(WORD_OPEN, reply_word(r.last_reply()));
+    CommandGate g;
+    TEST_ASSERT_TRUE(g.submit(1, true, true, 0x0002, 1000));
+    g.service(true, 1000 + 1900000);  // 1.9 s without a status request
+    TEST_ASSERT_TRUE(g.pending());
+    TEST_ASSERT_EQUAL_HEX16(WORD_OPEN, g.take(true, 1000 + 1900000));
   }
   {
-    Rig r = live_rig();
-    r.esp(esp_cmd(1));
-    for (int i = 0; i < 21; i++) {  // 2.1 s
-      r.advance(100000 - 5 * 521);
-      r.bus(broadcast(0, 0x0002));
-    }
-    TEST_ASSERT_FALSE(r.c.command_pending());
-    r.bus(status_request(0));
-    TEST_ASSERT_EQUAL_HEX16(WORD_NONE, reply_word(r.last_reply()));
+    CommandGate g;
+    TEST_ASSERT_TRUE(g.submit(1, true, true, 0x0002, 1000));
+    g.service(true, 1000 + 2100000);  // 2.1 s
+    TEST_ASSERT_FALSE(g.pending());
+    TEST_ASSERT_EQUAL_HEX16(WORD_NONE, g.take(true, 1000 + 2100000));
   }
-  {  // expiry is also enforced when tick() was never called in between
+  {  // expiry is also enforced when service() was never called in between
     CommandGate g;
     TEST_ASSERT_TRUE(g.submit(1, true, true, 0, 1000));
     TEST_ASSERT_EQUAL_HEX16(WORD_NONE, g.take(true, 1000 + CMD_EXPIRY_US + 1));
@@ -448,52 +586,413 @@ static void test_gate_expiry() {
     TEST_ASSERT_EQUAL_HEX16(WORD_OPEN, g.take(true, 1000 + CMD_EXPIRY_US));
     TEST_ASSERT_EQUAL_HEX16(WORD_NONE, g.take(true, 1000 + CMD_EXPIRY_US));
   }
+  {  // through the controller: verified, then the drive does not poll for 2.1 s
+    Rig r = live_rig();
+    TEST_ASSERT_EQUAL(0, r.command(SIGNED_CMD_OPEN));
+    TEST_ASSERT_TRUE(r.c.command_pending());
+    for (int i = 0; i < 21; i++) {
+      r.advance(100000 - 5 * 521);
+      r.bus(broadcast(0, 0x0002));
+    }
+    TEST_ASSERT_FALSE(r.c.command_pending());
+    r.bus(status_request(0));
+    TEST_ASSERT_EQUAL_HEX16(WORD_NONE, reply_word(r.last_reply()));
+  }
 }
 
 static void test_gate_rejected_while_bus_not_alive() {
+  CommandGate g;
+  TEST_ASSERT_FALSE(g.submit(1, true, false, 0x0002, 1000));
+  TEST_ASSERT_FALSE(g.pending());
+
+  // Controller: never saw a broadcast
   Rig r;
   r.set_jumper(true);
-  r.esp(esp_cmd(1));  // never saw a broadcast
+  Bytes nonce;
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  TEST_ASSERT_EQUAL((int)AuthCode::BusDown,
+                    r.send_signed(signed_frame(nonce, 0, 1, sign_command(0, nonce, 1, 0)), false));
+  TEST_ASSERT_EQUAL_UINT32(0, r.crypto->jobs);  // not even verified
   r.bus(status_request(0));
   TEST_ASSERT_EQUAL_HEX16(WORD_NONE, reply_word(r.last_reply()));
 
+  // bus silent for 4 s before the command arrives
   r.bus(broadcast(0, 0x0002));
-  r.advance(4000000);  // bus silent for 4 s
-  r.esp(esp_cmd(1));
+  r.advance(4000000);
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  TEST_ASSERT_EQUAL((int)AuthCode::BusDown,
+                    r.send_signed(signed_frame(nonce, 0, 1, sign_command(0, nonce, 1, 0)), false));
   r.bus(broadcast(1, 0x0002));
   r.bus(status_request(1));
   TEST_ASSERT_EQUAL_HEX16(WORD_NONE, reply_word(r.last_reply()));
+
+  // bus dies while the signature is being checked: valid, but not delivered
+  r.crypto->verify_us = 2800000;  // verdict after the bus-alive window has closed
+  r.bus(broadcast(2, 0x0002));
+  r.advance(500000);
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  TEST_ASSERT_EQUAL((int)AuthCode::BusDown,
+                    r.send_signed(signed_frame(nonce, 0, 1, sign_command(0, nonce, 1, 0)), false));
+  TEST_ASSERT_EQUAL_UINT32(1, r.crypto->jobs);
+  TEST_ASSERT_FALSE(r.c.command_pending());
 }
 
 static void test_gate_rejected_while_cmd_en_off() {
-  Rig r;  // jumper open from the start
+  CommandGate g;
+  for (int a = 0; a < 8; a++) TEST_ASSERT_FALSE(g.submit((uint8_t)a, false, true, 0x0040, 1000));
+  TEST_ASSERT_TRUE(g.submit(1, true, true, 0x0040, 1000));
+  g.service(false, 1001);  // jumper opened while a command is pending
+  TEST_ASSERT_FALSE(g.pending());
+  TEST_ASSERT_TRUE(g.submit(1, true, true, 0x0040, 2000));
+  TEST_ASSERT_EQUAL_HEX16(WORD_NONE, g.take(false, 2001));
+
+  // Controller, jumper open from the start: the link is deaf and mute
+  Rig r;
   r.bus(broadcast(0, 0x0040));
-  for (int a = 0; a < 8; a++) {
-    r.esp(esp_cmd((uint8_t)a));
-    TEST_ASSERT_FALSE(r.c.command_pending());
-    r.bus(status_request((uint8_t)a));
-    TEST_ASSERT_EQUAL_HEX16(WORD_NONE, reply_word(r.last_reply()));
-  }
-  // jumper opened while a command is pending
+  r.esp(challenge_request());
+  r.advance(100000);
+  TEST_ASSERT_EQUAL_UINT32(0, r.auth_frames.size());
+  TEST_ASSERT_EQUAL_UINT32(0, r.crypto->nonces_taken);
+
+  // jumper opened while a verified command waits for the drive
   r.set_jumper(true);
-  r.bus(broadcast(0, 0x0040));
-  r.esp(esp_cmd(1));
+  r.broadcast_frame = broadcast(0, 0x0040);
+  r.bus(r.broadcast_frame);
+  TEST_ASSERT_EQUAL(0, r.command(SIGNED_CMD_OPEN));
   TEST_ASSERT_TRUE(r.c.command_pending());
   r.set_jumper(false);
   TEST_ASSERT_FALSE(r.c.command_pending());
   r.bus(status_request(0));
   TEST_ASSERT_EQUAL_HEX16(WORD_NONE, reply_word(r.last_reply()));
-  // half a frame before the jumper opens, the rest after it closes again
+
+  // jumper opened while the signature is being checked: the verdict is dropped
   r.set_jumper(true);
-  r.bus(broadcast(0, 0x0040));
-  r.esp({0x55, 0x01, 0x01});
+  r.bus(r.broadcast_frame);
+  Bytes nonce;
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  size_t frames = r.auth_frames.size();
+  r.esp(signed_frame(nonce, 0, 1, sign_command(0, nonce, 1, 0)));
+  TEST_ASSERT_TRUE(r.c.verifying());
   r.jumper = false;
   r.advance(60000);
   r.jumper = true;
   r.advance(60000);
-  r.esp({0x01, 0x58});
+  for (int i = 0; i < 10; i++) {
+    r.advance(100000);
+    r.bus(r.broadcast_frame);
+  }
+  TEST_ASSERT_FALSE(r.c.command_pending());
+  TEST_ASSERT_EQUAL_UINT32(frames, r.auth_frames.size());
   r.bus(status_request(0));
   TEST_ASSERT_EQUAL_HEX16(WORD_NONE, reply_word(r.last_reply()));
+
+  // jumper opened between challenge and command: the challenge is gone
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  r.set_jumper(false);
+  r.set_jumper(true);
+  r.bus(r.broadcast_frame);
+  TEST_ASSERT_EQUAL((int)AuthCode::NoChallenge,
+                    r.send_signed(signed_frame(nonce, 0, 1, sign_command(0, nonce, 1, 0))));
+
+  // half a frame before the jumper opens, the rest after it closes again
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  const Bytes f = signed_frame(nonce, 0, 1, sign_command(0, nonce, 1, 0));
+  frames = r.auth_frames.size();
+  r.esp(Bytes(f.begin(), f.begin() + 40));
+  r.jumper = false;
+  r.advance(60000);
+  r.jumper = true;
+  r.advance(60000);
+  r.esp(Bytes(f.begin() + 40, f.end()));
+  r.advance(500000);
+  TEST_ASSERT_EQUAL_UINT32(frames, r.auth_frames.size());
+  TEST_ASSERT_FALSE(r.c.command_pending());
+}
+
+// ------------------------------------------------------------- signed commands
+static void test_auth_frame_vectors() {
+  uint8_t nonce[NONCE_LEN];
+  for (size_t i = 0; i < NONCE_LEN; i++) nonce[i] = (uint8_t)(i + 1);
+  uint8_t c[ESP_CHALLENGE_FRAME_LEN];
+  TEST_ASSERT_EQUAL_UINT32(22, build_esp_challenge_frame(AuthCode::Ok, nonce, c));
+  // 55 10 12 | code | nonce 01..10 | lifetime 30 s | sum
+  ASSERT_BYTES(Bytes({0x55, 0x10, 0x12, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                      16, 0x1E, 0x1D}),
+               Bytes(c, c + sizeof c));
+  uint8_t r[ESP_RESULT_FRAME_LEN];
+  TEST_ASSERT_EQUAL_UINT32(9, build_esp_result_frame(AuthCode::BadSignature, nonce, r));
+  ASSERT_BYTES(Bytes({0x55, 0x11, 0x05, 0x01, 1, 2, 3, 4, 0x76}), Bytes(r, r + sizeof r));
+  ASSERT_BYTES(Bytes({0x55, 0x10, 0x00, 0x65}), challenge_request());
+  TEST_ASSERT_EQUAL_UINT32(86, signed_frame(Bytes(16), 0, 1, Bytes(64)).size());
+  TEST_ASSERT_EQUAL_UINT32(34, SIGNED_MSG_LEN);
+  TEST_ASSERT_EQUAL_UINT32(30, CHALLENGE_LIFETIME_US / 1000000);
+}
+
+static void test_auth_open_and_close_by_both_phones() {
+  for (int phone = 0; phone < 2; phone++) {
+    Rig r = live_rig(0x0002);
+    Bytes nonce;
+    TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+    TEST_ASSERT_TRUE(r.c.challenge_live());
+    // challenge frame: code 0, the nonce, lifetime in seconds
+    TEST_ASSERT_EQUAL_UINT8(30, r.auth_frames.back()[4 + NONCE_LEN]);
+    const Bytes f = signed_frame(nonce, (uint8_t)phone, SIGNED_CMD_OPEN,
+                                 sign_command(phone, nonce, SIGNED_CMD_OPEN, (uint8_t)phone));
+    r.esp(f);
+    TEST_ASSERT_TRUE(r.c.verifying());
+    TEST_ASSERT_FALSE(r.c.command_pending());  // nothing before the verdict
+    r.advance(250000);
+    TEST_ASSERT_FALSE(r.c.command_pending());
+    r.advance(100000);
+    TEST_ASSERT_TRUE(r.c.command_pending());
+    // result frame: code 0, first four bytes of the nonce
+    TEST_ASSERT_EQUAL_UINT8(0, r.auth_frames.back()[3]);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(nonce.data(), &r.auth_frames.back()[4], RESULT_TAG_LEN);
+    r.bus(status_request(0));
+    TEST_ASSERT_EQUAL_HEX16(WORD_OPEN, reply_word(r.last_reply()));
+
+    TEST_ASSERT_EQUAL(0, r.command(SIGNED_CMD_CLOSE, phone));
+    r.bus(status_request(1));
+    TEST_ASSERT_EQUAL_HEX16(WORD_CLOSE, reply_word(r.last_reply()));
+    r.bus(status_request(2));
+    TEST_ASSERT_EQUAL_HEX16(WORD_NONE, reply_word(r.last_reply()));
+  }
+}
+
+// Whatever is wrong with a signed frame: its code, and never a command.
+static int refused(Rig& r, const Bytes& frame) {
+  const int code = r.send_signed(frame);
+  TEST_ASSERT_FALSE(r.c.command_pending());
+  r.bus(status_request(5));
+  TEST_ASSERT_EQUAL_HEX16(WORD_NONE, reply_word(r.last_reply()));
+  return code;
+}
+
+static void test_auth_bad_signatures() {
+  Rig r = live_rig();
+  Bytes nonce;
+  // a signature with one bit flipped, in r and in s
+  for (size_t bit : {0u, 255u, 256u, 511u}) {
+    TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+    Bytes sig = sign_command(0, nonce, 1, 0);
+    sig[bit / 8] ^= (uint8_t)(1u << (bit % 8));
+    TEST_ASSERT_EQUAL((int)AuthCode::BadSignature, refused(r, signed_frame(nonce, 0, 1, sig)));
+  }
+  // signed "close", sent as "open" (and the other way round)
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  TEST_ASSERT_EQUAL((int)AuthCode::BadSignature,
+                    refused(r, signed_frame(nonce, 0, 1, sign_command(0, nonce, 2, 0))));
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  TEST_ASSERT_EQUAL((int)AuthCode::BadSignature,
+                    refused(r, signed_frame(nonce, 0, 2, sign_command(0, nonce, 1, 0))));
+  // phone 0 claims slot 1, with and without signing for slot 1
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  TEST_ASSERT_EQUAL((int)AuthCode::BadSignature,
+                    refused(r, signed_frame(nonce, 1, 1, sign_command(0, nonce, 1, 1))));
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  TEST_ASSERT_EQUAL((int)AuthCode::BadSignature,
+                    refused(r, signed_frame(nonce, 1, 1, sign_command(0, nonce, 1, 0))));
+  // a stranger's key
+  uint8_t pub[64], priv[32], msg[SIGNED_MSG_LEN], hash[32], sig[64];
+  uECC_make_key(pub, priv, uECC_secp256r1());
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  authcrypto::build_signed_message(nonce.data(), 1, 0, msg);
+  authcrypto::sha256(msg, sizeof msg, hash);
+  uECC_sign(priv, hash, sizeof hash, sig, uECC_secp256r1());
+  TEST_ASSERT_EQUAL((int)AuthCode::BadSignature,
+                    refused(r, signed_frame(nonce, 0, 1, Bytes(sig, sig + 64))));
+  // all zero, all ones
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  TEST_ASSERT_EQUAL((int)AuthCode::BadSignature, refused(r, signed_frame(nonce, 0, 1, Bytes(64, 0x00))));
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  TEST_ASSERT_EQUAL((int)AuthCode::BadSignature, refused(r, signed_frame(nonce, 0, 1, Bytes(64, 0xFF))));
+  // a slot without a key
+  for (uint8_t slot : {2, 3, 7, 8, 128, 255}) {
+    TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+    TEST_ASSERT_EQUAL((int)AuthCode::UnknownKey,
+                      refused(r, signed_frame(nonce, slot, 1, sign_command(0, nonce, 1, slot))));
+  }
+  // after all that an honest command still works
+  TEST_ASSERT_EQUAL(0, r.command(SIGNED_CMD_OPEN));
+  TEST_ASSERT_TRUE(r.c.command_pending());
+}
+
+// Only open and close exist, even for a phone that signs something else correctly.
+static void test_auth_only_open_and_close() {
+  Rig r = live_rig(0x0040);  // moving, so the gate itself would take a stop
+  for (int cmd = 0; cmd < 256; cmd++) {
+    if (cmd == SIGNED_CMD_OPEN || cmd == SIGNED_CMD_CLOSE) continue;
+    Bytes nonce;
+    TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+    const unsigned jobs = r.crypto->jobs;
+    r.esp(signed_frame(nonce, 0, (uint8_t)cmd, sign_command(0, nonce, (uint8_t)cmd, 0)));
+    r.advance(2000);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)AuthCode::BadCommand, r.auth_frames.back()[3]);
+    TEST_ASSERT_EQUAL_UINT32(jobs, r.crypto->jobs);
+    TEST_ASSERT_FALSE(r.c.command_pending());
+    TEST_ASSERT_FALSE(r.c.challenge_live());  // and the challenge is used up
+  }
+}
+
+static void test_auth_replay_and_single_use() {
+  Rig r = live_rig();
+  // no challenge was ever issued
+  Bytes nonce(NONCE_LEN, 0);
+  TEST_ASSERT_EQUAL((int)AuthCode::NoChallenge,
+                    refused(r, signed_frame(nonce, 0, 1, sign_command(0, nonce, 1, 0))));
+  TEST_ASSERT_EQUAL_UINT32(0, r.crypto->jobs);
+
+  // a recorded good frame, sent again: at once, and after the door answered
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  const Bytes good = signed_frame(nonce, 0, 1, sign_command(0, nonce, 1, 0));
+  TEST_ASSERT_EQUAL(0, r.send_signed(good));
+  r.bus(status_request(0));
+  TEST_ASSERT_EQUAL_HEX16(WORD_OPEN, reply_word(r.last_reply()));
+  for (int i = 0; i < 3; i++) TEST_ASSERT_EQUAL((int)AuthCode::NoChallenge, refused(r, good));
+  // also not after a new challenge was issued (other nonce), which stays usable
+  Bytes nonce2;
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce2));
+  TEST_ASSERT_TRUE(nonce != nonce2);
+  TEST_ASSERT_EQUAL((int)AuthCode::NoChallenge, refused(r, good));
+  TEST_ASSERT_TRUE(r.c.challenge_live());
+  TEST_ASSERT_EQUAL(0, r.send_signed(signed_frame(nonce2, 1, 2, sign_command(1, nonce2, 2, 1))));
+
+  // a failed attempt uses the challenge up too: the right signature comes too late
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  Bytes bad = sign_command(0, nonce, 1, 0);
+  bad[10] ^= 1;
+  r.bus(status_request(1));  // takes the "close" from above
+  TEST_ASSERT_EQUAL((int)AuthCode::BadSignature, refused(r, signed_frame(nonce, 0, 1, bad)));
+  TEST_ASSERT_EQUAL((int)AuthCode::NoChallenge,
+                    refused(r, signed_frame(nonce, 0, 1, sign_command(0, nonce, 1, 0))));
+
+  // a newer challenge replaces the older one
+  Bytes n1, n2;
+  TEST_ASSERT_EQUAL(0, r.challenge(&n1));
+  TEST_ASSERT_EQUAL(0, r.challenge(&n2));
+  TEST_ASSERT_EQUAL((int)AuthCode::NoChallenge,
+                    refused(r, signed_frame(n1, 0, 1, sign_command(0, n1, 1, 0))));
+  TEST_ASSERT_EQUAL(0, r.send_signed(signed_frame(n2, 0, 1, sign_command(0, n2, 1, 0))));
+}
+
+static void test_auth_challenge_expiry() {
+  for (int late = 0; late < 2; late++) {
+    Rig r = live_rig();
+    Bytes nonce;
+    TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+    const Bytes f = signed_frame(nonce, 0, 1, sign_command(0, nonce, 1, 0));
+    // the frame takes 86 * 521 us; aim its last byte just before / after the limit
+    const uint64_t issued = r.now - 2000;
+    const uint64_t target = issued + CHALLENGE_LIFETIME_US + (late ? 3000 : -3000);
+    while (r.now + 100000 < target - f.size() * 521) {
+      r.advance(100000 - 5 * 521);
+      r.bus(r.broadcast_frame);
+    }
+    r.advance(target - f.size() * 521 - r.now);
+    TEST_ASSERT_EQUAL(late ? (int)AuthCode::NoChallenge : (int)AuthCode::Ok, r.send_signed(f));
+    TEST_ASSERT_EQUAL(!late, r.c.command_pending());
+  }
+  // an unused challenge dies by itself
+  Rig r = live_rig();
+  TEST_ASSERT_EQUAL(0, r.challenge());
+  r.advance(CHALLENGE_LIFETIME_US - 100000);
+  TEST_ASSERT_TRUE(r.c.challenge_live());
+  r.advance(200000);
+  TEST_ASSERT_FALSE(r.c.challenge_live());
+}
+
+static void test_auth_busy_and_verifier_timeout() {
+  Rig r = live_rig();
+  Bytes nonce;
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  const Bytes good = signed_frame(nonce, 0, 1, sign_command(0, nonce, 1, 0));
+  r.esp(good);
+  TEST_ASSERT_TRUE(r.c.verifying());
+  // while core 1 works: a second command and a challenge request are turned away
+  r.esp(good);
+  r.advance(2000);
+  TEST_ASSERT_EQUAL_UINT8((uint8_t)AuthCode::Busy, r.auth_frames.back()[3]);
+  TEST_ASSERT_EQUAL_UINT8(ESP_CMD_SIGNED, r.auth_frames.back()[1]);
+  r.esp(challenge_request());
+  r.advance(2000);
+  TEST_ASSERT_EQUAL_UINT8((uint8_t)AuthCode::Busy, r.auth_frames.back()[3]);
+  TEST_ASSERT_EQUAL_UINT8(ESP_CMD_CHALLENGE, r.auth_frames.back()[1]);
+  TEST_ASSERT_EQUAL_UINT32(1, r.crypto->jobs);
+  // the first one is not disturbed
+  r.advance(300000);
+  TEST_ASSERT_EQUAL_UINT8((uint8_t)AuthCode::Ok, r.auth_frames.back()[3]);
+  TEST_ASSERT_TRUE(r.c.command_pending());
+  r.bus(status_request(0));
+  TEST_ASSERT_EQUAL_HEX16(WORD_OPEN, reply_word(r.last_reply()));
+
+  // core 1 never answers: "not ready" after 3 s, no command, bus replies go on
+  r.crypto->stuck = true;
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  const size_t replies = r.replies.size();
+  const size_t frames = r.auth_frames.size();
+  r.esp(signed_frame(nonce, 0, 1, sign_command(0, nonce, 1, 0)));
+  TEST_ASSERT_TRUE(r.c.verifying());
+  const uint64_t t0 = r.now;
+  int code = -1;
+  while (r.now - t0 < 4000000 && r.auth_frames.size() == frames) {
+    r.advance(100000 - 9 * 521);
+    r.bus(r.broadcast_frame);
+    r.bus(status_request(3));
+  }
+  if (r.auth_frames.size() > frames) code = r.auth_frames.back()[3];
+  TEST_ASSERT_EQUAL((int)AuthCode::NotReady, code);
+  TEST_ASSERT_TRUE(r.now - t0 > VERIFY_TIMEOUT_US && r.now - t0 < VERIFY_TIMEOUT_US + 200000);
+  TEST_ASSERT_TRUE(r.replies.size() - replies >= 29);
+  TEST_ASSERT_FALSE(r.c.command_pending());
+  // the verdict arriving after all ("valid") is not acted on
+  r.crypto->stuck = false;
+  r.crypto->job_stuck = false;
+  TEST_ASSERT_TRUE(r.crypto->finished() && r.crypto->verdict == Verdict::Valid);
+  r.advance(500000);
+  TEST_ASSERT_FALSE(r.c.command_pending());
+  r.bus(r.broadcast_frame);
+  TEST_ASSERT_EQUAL(0, r.command(SIGNED_CMD_CLOSE));
+}
+
+static void test_auth_no_nonce_no_challenge() {
+  Rig r = live_rig();
+  r.crypto->nonce_ready = false;
+  TEST_ASSERT_EQUAL((int)AuthCode::NotReady, r.challenge());
+  TEST_ASSERT_FALSE(r.c.challenge_live());
+  // the frame carries no nonce
+  for (size_t i = 0; i < NONCE_LEN; i++) TEST_ASSERT_EQUAL_UINT8(0, r.auth_frames.back()[4 + i]);
+  Bytes zero(NONCE_LEN, 0);
+  TEST_ASSERT_EQUAL((int)AuthCode::NoChallenge,
+                    refused(r, signed_frame(zero, 0, 1, sign_command(0, zero, 1, 0))));
+  // a live challenge survives a request that could not be served
+  r.crypto->nonce_ready = true;
+  Bytes nonce;
+  TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+  r.crypto->nonce_ready = false;
+  TEST_ASSERT_EQUAL((int)AuthCode::NotReady, r.challenge());
+  TEST_ASSERT_EQUAL(0, r.send_signed(signed_frame(nonce, 0, 1, sign_command(0, nonce, 1, 0))));
+
+  // a controller without any crypto port
+  Controller c;
+  uint64_t t = 1000;
+  c.tick(true, t);
+  c.tick(true, t += 60000);
+  for (uint8_t b : challenge_request()) c.on_esp_byte(b, t += 521);
+  uint8_t f[ESP_TX_FRAME_MAX];
+  TEST_ASSERT_EQUAL_UINT32(ESP_CHALLENGE_FRAME_LEN, c.poll_auth_frame(f));
+  TEST_ASSERT_EQUAL_UINT8((uint8_t)AuthCode::NotReady, f[3]);
+  TEST_ASSERT_EQUAL_UINT32(0, c.poll_auth_frame(f));
+}
+
+// The status frame is never held up by answers to the phone.
+static void test_auth_status_frame_goes_first() {
+  Rig r = live_rig(0x0002);
+  for (int i = 0; i < 20; i++) r.esp(challenge_request());  // a flood of requests
+  r.c.on_bus_byte(0, r.now);                                  // (keeps the matcher busy)
+  for (uint8_t x : broadcast(3, 0x0040)) r.c.on_bus_byte(x, r.now += 521);
+  uint8_t f[ESP_TX_FRAME_MAX];
+  TEST_ASSERT_TRUE(r.c.poll_status_frame(r.now, f));  // the change goes out first
+  ASSERT_BYTES(Bytes({0x55, 0x00, 0x02, 0x40, 0x00, 0x97}), Bytes(f, f + ESP_STATUS_FRAME_LEN));
 }
 
 static void test_debounce() {
@@ -534,7 +1033,7 @@ static void test_decoder_rejects() {
   EspFrame f;
   uint64_t t = 0;
   TEST_ASSERT_FALSE(feed(d, {0x55, 0x01, 0x01, 0x01, 0x59}, t, f));        // bad checksum
-  TEST_ASSERT_FALSE(feed(d, {0x55, 0x01, 0x10, 0x01, 0x67}, t, f));        // length 16
+  TEST_ASSERT_FALSE(feed(d, {0x55, 0x01, 0x53, 0x01, 0xAA}, t, f));        // length 83
   TEST_ASSERT_FALSE(feed(d, {0x55, 0x01, 0xFF, 0x01, 0x56}, t, f));        // length 255
   TEST_ASSERT_FALSE(feed(d, {0x54, 0x01, 0x01, 0x01, 0x57}, t, f));        // wrong sync
   TEST_ASSERT_FALSE(feed(d, {0xAA, 0x01, 0x01, 0x01, 0xAD}, t, f));        // wrong sync
@@ -566,26 +1065,34 @@ static void test_decoder_other_frames_are_ignored_by_controller() {
   r.esp({0x55, 0x02, 0x01, 0x01, 0x59});              // command byte 2
   r.esp({0x55, 0x01, 0x02, 0x01, 0x01, 0x5A});        // command 1 with length 2
   r.esp({0x55, 0x01, 0x00, 0x56});                    // command 1 with length 0
-  r.esp({0x55, 0x7F, 0x0F, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0xF2});  // max length
+  r.esp(esp_frame(ESP_CMD_CHALLENGE, {0x00}));        // challenge request with data
+  r.esp(esp_frame(ESP_CMD_SIGNED, Bytes(81, 1)));     // signed command one byte short
+  r.esp(esp_frame(ESP_CMD_SIGNED, {}));
+  r.esp(esp_frame(0x12, Bytes(82, 1)));               // unknown command, full length
+  r.advance(100000);
   TEST_ASSERT_FALSE(r.c.command_pending());
+  TEST_ASSERT_EQUAL_UINT32(0, r.auth_frames.size());
+  TEST_ASSERT_EQUAL_UINT32(0, r.crypto->nonces_taken);
   r.bus(status_request(0));
   TEST_ASSERT_EQUAL_HEX16(WORD_NONE, reply_word(r.last_reply()));
-  r.esp(esp_cmd(1));  // decoder is still in sync
-  TEST_ASSERT_TRUE(r.c.command_pending());
+  TEST_ASSERT_EQUAL(0, r.challenge());  // decoder is still in sync
 }
 
 static void test_decoder_max_length_frame() {
   EspDecoder d;
   EspFrame f;
   uint64_t t = 0;
-  Bytes b = {0x55, 0x07, 0x0F};
-  for (int i = 0; i < 15; i++) b.push_back((uint8_t)(i + 1));
-  uint8_t sum = 0;
-  for (uint8_t x : b) sum = (uint8_t)(sum + x);
-  b.push_back(sum);
-  TEST_ASSERT_TRUE(feed(d, b, t, f));
-  TEST_ASSERT_EQUAL_UINT8(15, f.len);
-  TEST_ASSERT_EQUAL_UINT8(15, f.data[14]);
+  Bytes data;
+  for (int i = 0; i < 82; i++) data.push_back((uint8_t)(i + 1));
+  TEST_ASSERT_TRUE(feed(d, esp_frame(0x07, data), t, f));
+  TEST_ASSERT_EQUAL_UINT8(82, f.len);
+  TEST_ASSERT_EQUAL_UINT8(1, f.data[0]);
+  TEST_ASSERT_EQUAL_UINT8(82, f.data[81]);
+  // one more is refused at the length byte; the decoder resyncs on the next frame
+  data.push_back(83);
+  TEST_ASSERT_FALSE(feed(d, esp_frame(0x07, data), t, f));
+  t += 100000;
+  TEST_ASSERT_TRUE(feed(d, {0x55, 0x01, 0x01, 0x01, 0x58}, t, f));
 }
 
 // ---------------------------------------------------------------- status frames
@@ -669,12 +1176,17 @@ static void test_fuzz_bus_matcher() {
          requests_injected, broadcasts);
 }
 
+// Random bytes on the ESP link, and the verifier replaced by one that calls
+// everything valid: still no command, because no random frame carries the nonce
+// of a live challenge.
 static void test_fuzz_esp_decoder() {
   std::mt19937 rng(424242);
   Rig r = live_rig(0x0040);
+  r.crypto->always_valid = true;
+  r.crypto->verify_us = 0;
   EspDecoder d;
   EspFrame f;
-  unsigned frames = 0, action_frames = 0;
+  unsigned frames = 0, challenge_requests = 0;
   uint64_t t = r.now;
   for (int i = 0; i < 1000000; i++) {
     uint8_t b = (uint8_t)rng();
@@ -688,15 +1200,40 @@ static void test_fuzz_esp_decoder() {
     r.c.on_esp_byte(b, t);
     if (d.push(b, t, f)) {
       frames++;
-      if (f.cmd == 0x01 && f.len == 1) action_frames++;
+      if (f.cmd == ESP_CMD_CHALLENGE && f.len == 0) challenge_requests++;
     }
     TEST_ASSERT_FALSE(r.c.command_pending());
+    TEST_ASSERT_FALSE(r.c.verifying());
   }
-  // Random data does form checksum-valid frames now and then (8-bit sum), but
-  // none of them is "55 01 01 xx chk", so no command may ever appear.
-  TEST_ASSERT_EQUAL_UINT32(0, action_frames);
-  printf("fuzz esp: %u checksum-valid frames, %u action frames, 0 commands\n", frames,
-         action_frames);
+  TEST_ASSERT_EQUAL_UINT32(0, r.crypto->jobs);
+  printf("fuzz esp: %u checksum-valid frames, %u challenge requests, 0 commands\n", frames,
+         challenge_requests);
+}
+
+// A good signed frame with one byte changed (checksum repaired) never opens
+// the door, wherever the change is. Real verifier.
+static void test_fuzz_mutated_signed_frames() {
+  std::mt19937 rng(77);
+  Rig r = live_rig();
+  unsigned by_code[8] = {0};
+  for (int i = 0; i < 400; i++) {
+    Bytes nonce;
+    TEST_ASSERT_EQUAL(0, r.challenge(&nonce));
+    Bytes f = signed_frame(nonce, 0, 1, sign_command(0, nonce, 1, 0));
+    const size_t pos = 3 + (i < 82 ? (size_t)i : rng() % 82);  // every data byte at least once
+    uint8_t delta = (uint8_t)(rng() | 1);
+    f[pos] ^= delta;
+    uint8_t sum = 0;
+    for (size_t k = 0; k + 1 < f.size(); k++) sum = (uint8_t)(sum + f[k]);
+    f.back() = sum;
+    const int code = r.send_signed(f);
+    TEST_ASSERT_TRUE(code >= 1 && code <= 7);
+    by_code[code]++;
+    TEST_ASSERT_FALSE(r.c.command_pending());
+  }
+  printf("fuzz signed: bad signature %u, no challenge %u, unknown key %u, bad command %u\n",
+         by_code[1], by_code[2], by_code[3], by_code[4]);
+  TEST_ASSERT_TRUE(by_code[1] > 200 && by_code[2] > 20 && by_code[3] > 0 && by_code[4] > 0);
 }
 
 int main(int, char**) {
@@ -714,13 +1251,22 @@ int main(int, char**) {
   RUN_TEST(test_bus_alive_window);
   RUN_TEST(test_time_slightly_in_the_past);
   RUN_TEST(test_esp_status_vectors);
-  RUN_TEST(test_esp_command_vectors);
+  RUN_TEST(test_legacy_unsigned_commands_are_ignored);
   RUN_TEST(test_gate_every_action_code);
   RUN_TEST(test_gate_soft_stop_condition);
   RUN_TEST(test_gate_delivered_once_and_newer_replaces_older);
   RUN_TEST(test_gate_expiry);
   RUN_TEST(test_gate_rejected_while_bus_not_alive);
   RUN_TEST(test_gate_rejected_while_cmd_en_off);
+  RUN_TEST(test_auth_frame_vectors);
+  RUN_TEST(test_auth_open_and_close_by_both_phones);
+  RUN_TEST(test_auth_bad_signatures);
+  RUN_TEST(test_auth_only_open_and_close);
+  RUN_TEST(test_auth_replay_and_single_use);
+  RUN_TEST(test_auth_challenge_expiry);
+  RUN_TEST(test_auth_busy_and_verifier_timeout);
+  RUN_TEST(test_auth_no_nonce_no_challenge);
+  RUN_TEST(test_auth_status_frame_goes_first);
   RUN_TEST(test_debounce);
   RUN_TEST(test_decoder_rejects);
   RUN_TEST(test_decoder_inter_byte_timeout);
@@ -729,5 +1275,6 @@ int main(int, char**) {
   RUN_TEST(test_status_frames_to_esp);
   RUN_TEST(test_fuzz_bus_matcher);
   RUN_TEST(test_fuzz_esp_decoder);
+  RUN_TEST(test_fuzz_mutated_signed_frames);
   return UNITY_END();
 }

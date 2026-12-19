@@ -1,12 +1,15 @@
 // ESP link: UART1, 19200 8N1, hardware FIFOs on, polled from the main loop.
 // The 32-byte receive FIFO covers the longest main loop pass (about 4.1 ms =
-// 8 bytes) with a wide margin.
+// 8 bytes) with a wide margin. A frame is written into the empty transmit FIFO
+// in one go, so no frame to the ESP may be longer than 32 bytes.
 #include "config.h"
 #include "hardware/gpio.h"
 #include "hardware/uart.h"
 #include "hw.h"
 
 #define ESP_UART uart1
+
+static_assert(hcp1::ESP_TX_FRAME_MAX <= 32, "frame longer than the transmit FIFO");
 
 void esp_link_init() {
   uart_init(ESP_UART, ESP_BAUD);

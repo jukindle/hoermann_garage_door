@@ -4,6 +4,11 @@
     ~/.platformio/penv/bin/python tools/bench.py                 # everything, 30 min soak
     ~/.platformio/penv/bin/python tools/bench.py --soak-min 1    # quick run
     ~/.platformio/penv/bin/python tools/bench.py --only 2.1,3.5  # selected tests
+    ~/.platformio/penv/bin/python tools/bench.py --make-key      # once, then flash the bench build
+
+The command tests sign with a bench key: --make-key writes bench.key (private,
+stays on this PC) and include/bench_key.h (public, compiled into the bench
+build only, slot 200). Without it those tests fail with "no bench key".
 
 The bridge (core 1 of the Pico) plays the door drive and the ESP32 and streams
 every edge on the four UART lines and the LED pin with a microsecond timestamp
@@ -20,7 +25,18 @@ import sys
 import threading
 import time
 
-import serial
+import p256
+
+try:
+    import serial
+except ImportError:  # --make-key works without it
+    serial = None
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BENCH_KEY_FILE = os.path.join(ROOT, "bench.key")
+BENCH_KEY_HEADER = os.path.join(ROOT, "include", "bench_key.h")
+BENCH_SLOT = 200
+BENCH_KEY = None  # private key (int), loaded in main()
 
 BIT = 1e6 / 19200.0
 CHAR = 10 * BIT
@@ -76,7 +92,53 @@ def esp_status(status):
     return bytes(f + [sum(f) & 0xFF])
 
 
-ACTION_WORD = {0: 0x0000, 1: 0x1001, 2: 0x1002, 3: 0x1010, 4: 0x1008, 5: 0x1004, 6: 0x1004, 7: 0x10FF}
+def esp_frame(cmd, data=b""):
+    f = bytes([0x55, cmd, len(data)]) + bytes(data)
+    return f + bytes([sum(f) & 0xFF])
+
+
+def split_esp(data):
+    """Cuts a run of bytes on the ESP link into (cmd, data) frames. The firmware
+    sends frames back to back, so one captured burst can hold several."""
+    out = []
+    d = bytes(data)
+    i = 0
+    while i + 4 <= len(d):
+        if d[i] != 0x55:
+            i += 1
+            continue
+        n = d[i + 2]
+        if i + 4 + n <= len(d) and sum(d[i:i + 3 + n]) & 0xFF == d[i + 3 + n]:
+            out.append((d[i + 1], d[i + 3:i + 3 + n]))
+            i += 4 + n
+        else:
+            i += 1
+    return out
+
+
+AUTH_CODES = ["ok", "bad_signature", "no_challenge", "unknown_key", "bad_command", "bus_down", "busy", "not_ready"]
+WORD_OF = {1: 0x1001, 2: 0x1002}
+
+
+def make_bench_key():
+    d = p256.new_private_key()
+    with open(BENCH_KEY_FILE, "w") as f:
+        f.write("%064x\n" % d)
+    os.chmod(BENCH_KEY_FILE, 0o600)
+    pub = p256.public_point(d)
+    rows = ",\n    ".join(", ".join("0x%02x" % b for b in pub[i:i + 16]) for i in range(0, 64, 16))
+    with open(BENCH_KEY_HEADER, "w") as f:
+        f.write("// Written by tools/bench.py --make-key. Bench build only (slot 200). Do not edit.\n"
+                "#pragma once\n#include <stdint.h>\n\nstatic const uint8_t BENCH_KEY[64] = {\n    %s};\n" % rows)
+    print("Wrote bench.key and include/bench_key.h. Now flash the bench build: tools/flash.sh bench")
+
+
+def load_bench_key():
+    try:
+        with open(BENCH_KEY_FILE) as f:
+            return int(f.read().strip(), 16)
+    except (OSError, ValueError):
+        return None
 
 
 def hx(b):
@@ -841,12 +903,134 @@ def t3_3(br, a):
 
 
 def command_cycles(actions, status):
-    """One command per 3 cycles, sent 20 ms before the status request of the first one."""
+    """One upstream-style unsigned command per 3 cycles, 12 ms before a status request."""
     sends = cycles(3 * len(actions) + 2, 50, status=status)
     for k, act in enumerate(actions):
         t = (2 + 3 * k) * 50000
         sends.append((t - 12000, CH_ESP, esp_command(act), 0))
     return sends
+
+
+VERIFY_TIMING = Timing()   # replies sent while core 1 was checking a signature
+VERIFY_MS = Stats()        # signed frame complete -> result frame
+VERIFY_ERRORS = []
+
+
+class Exchange:
+    """One signed command, played as phone and ESP32, while the simulated drive
+    keeps polling every 50 ms. Everything is scheduled on the Pico's clock."""
+
+    def __init__(self, br, status=0x0002):
+        self.br = br
+        self.status = status
+        self.run = Run()
+        self.fw_esp = []          # (t_end, cmd, data) of every frame the firmware sent to the ESP
+        self.requests = True      # status requests on/off (broadcasts always go on while polling)
+        self.polling = True
+        self.k = 0
+        br.sleep(0.02)
+        br.flush()
+        self.run.t0 = self.t_next = br.now() + 60000
+
+    def pump(self, until):
+        """Lets time pass until 'until' (Pico clock): tops up the drive's polls, collects frames."""
+        br = self.br
+        while True:
+            now = br.now()
+            while self.polling and self.t_next < now + 300000:
+                c = self.k & 15
+                br.send(CH_DRIVE, broadcast(c, self.status), self.t_next, 833)
+                if self.requests:
+                    br.send(CH_DRIVE, status_request(c), self.t_next + 8000, 833)
+                self.k += 1
+                self.t_next += 50000
+            if not self.polling:
+                self.t_next = max(self.t_next, now + 60000)
+            self.collect()
+            if now >= until:
+                return
+            br.wait_until(min(until, now + 100000))
+
+    def collect(self):
+        for ch in range(4):
+            got = self.br.take(ch)
+            self.run.frames[ch].extend(got)
+            if ch == CH_FW_ESP:
+                for f in got:
+                    self.fw_esp.extend((f.t_end, cmd, data) for cmd, data in split_esp(f.data))
+
+    def send_esp(self, frame, at):
+        """8 bytes at a time, back to back. Returns when the last byte has left."""
+        step = 8 * CHAR + 200
+        for n, i in enumerate(range(0, len(frame), 8)):
+            self.br.send(CH_ESP, frame[i:i + 8], at + n * step, 0)
+        return at + (len(frame) // 8) * step + (len(frame) % 8) * CHAR
+
+    def wait_frame(self, cmd, after, timeout_s):
+        deadline = self.br.now() + timeout_s * 1e6
+        while True:
+            hit = [f for f in self.fw_esp if f[1] == cmd and f[0] > after]
+            if hit:
+                return hit[0]
+            if self.br.now() >= deadline:
+                return None
+            self.pump(min(deadline, self.br.now() + 20000))
+
+    def challenge(self):
+        """Returns (code, nonce); code None = no answer."""
+        t = self.br.now() + 30000
+        self.send_esp(esp_frame(0x10), t)
+        f = self.wait_frame(0x10, t, 0.6)
+        if f is None or len(f[2]) != 18:
+            return None, None
+        return f[2][0], bytes(f[2][1:17])
+
+    def signed(self, nonce, command, slot=BENCH_SLOT, sig=None, sign_as=None):
+        """Sends a signed command. Returns the result code (None = no answer)."""
+        if sig is None:
+            sig = p256.sign_command(BENCH_KEY, nonce, command if sign_as is None else sign_as, slot)
+        frame = esp_frame(0x11, bytes(nonce) + bytes([slot, command]) + bytes(sig))
+        t_sent = self.send_esp(frame, self.br.now() + 30000)
+        f = self.wait_frame(0x11, t_sent - 5000, 4.5)
+        if f is None or len(f[2]) != 5:
+            return None
+        self.t_sent, self.t_result = t_sent, f[0]
+        if f[2][0] in (0, 1):  # a signature was really checked
+            VERIFY_MS.add((f[0] - t_sent) / 1000.0)
+            self.verify_window = (t_sent, f[0])
+        return f[2][0]
+
+    def finish(self, extra_s=0.4):
+        """Runs on for a moment, then returns the response word of every status reply."""
+        self.pump(self.br.now() + extra_s * 1e6)
+        self.polling = False
+        self.br.wait_until(self.t_next + 20000)
+        self.collect()
+        self.run.problems = self.br.check_health()
+        # replies sent during the signature check, for test 4.4
+        win = getattr(self, "verify_window", None)
+        if win:
+            pairs, _ = pair(self.run)
+            for d, replies in pairs:
+                if not (win[0] < d.t_end < win[1]) or not is_request(d.data):
+                    continue
+                want = default_reply(bytes(d.data), 0)
+                if len(replies) == 1 and bytes(replies[0].data) == want:
+                    VERIFY_TIMING.add(d, replies[0])
+                else:
+                    VERIFY_ERRORS.append("request %s during a signature check: %r" % (hx(d.data), replies))
+        return reply_words(self.run)
+
+
+def code_name(code):
+    return "no answer" if code is None else AUTH_CODES[code] if code < len(AUTH_CODES) else "code %d" % code
+
+
+def need_key(test_id, name):
+    if BENCH_KEY is None:
+        report(test_id, name, False, "no bench key: run tools/bench.py --make-key and flash the bench build")
+        return False
+    return True
 
 
 def t3_4(br, a):
@@ -855,102 +1039,173 @@ def t3_4(br, a):
     acts = list(range(8)) + [8, 0xFF]
     run = execute(br, command_cycles(acts, 0x0040))
     words = reply_words(run)
-    ok = len(words) == 3 * len(acts) + 2 and all(w == 0x1000 for w in words) and not run.problems
-    report("3.4", "Jumper open, every command", ok,
-           "%d commands sent (door 'opening'), %d replies, all 00 10: %s. %s"
-           % (len(acts), len(words), all(w == 0x1000 for w in words), summarize(run.problems)))
+    ex = Exchange(br, 0x0040)
+    code, _ = ex.challenge()
+    w2 = ex.finish()
+    auth = [f for f in ex.fw_esp if f[1] != 0x00]
+    ok = len(words) == 3 * len(acts) + 2 and all(w == 0x1000 for w in words + w2) and code is None and not auth \
+        and not run.problems
+    report("3.4", "Jumper open: the link is deaf", ok,
+           "%d unsigned commands and a challenge request sent: %d replies to the drive, all 00 10: %s; "
+           "challenge request answered: %s. %s"
+           % (len(acts), len(words) + len(w2), all(w == 0x1000 for w in words + w2), code is not None,
+              summarize(run.problems)))
 
 
 def t3_5(br, a):
+    name = "Jumper closed: signed open and close"
+    if not need_key("3.5", name):
+        return
     br.jumper(True)
     br.sleep(0.2)
-    acts = list(range(8))
-    run = execute(br, command_cycles(acts, 0x0040))
-    words = reply_words(run)
-    errs = list(run.problems)
-    for k, act in enumerate(acts):
-        got = words[2 + 3 * k:2 + 3 * k + 3]
-        if got != [ACTION_WORD[act], 0x1000, 0x1000]:
-            errs.append("action %d: replies %s" % (act, ["%04X" % w if w is not None else "?" for w in got]))
-    if words[:2] != [0x1000, 0x1000]:
-        errs.append("leading replies %r" % words[:2])
-    # unknown action codes do nothing
-    run2 = execute(br, command_cycles([8, 9, 0x80, 0xFF], 0x0040))
-    w2 = reply_words(run2)
-    if not w2 or any(w != 0x1000 for w in w2):
-        errs.append("unknown action produced %r" % w2)
-    report("3.5", "Jumper closed, every command", not errs,
-           "actions 0..7 (door 'opening'): each expected word in exactly one reply, the next two 00 10; "
-           "words seen: %s; unknown actions ignored. %s"
-           % (" ".join("%04X" % words[2 + 3 * k] if words[2 + 3 * k] is not None else "?" for k in range(8)),
-              summarize(errs)))
+    errs = []
+    for cmd in (1, 2):
+        ex = Exchange(br)
+        ccode, nonce = ex.challenge()
+        code = ex.signed(nonce, cmd) if ccode == 0 else None
+        words = ex.finish()
+        got = [w for w in words if w != 0x1000]
+        if ccode != 0 or code != 0 or got != [WORD_OF[cmd]]:
+            errs.append("command %d: challenge %s, result %s, words %s"
+                        % (cmd, code_name(ccode), code_name(code), ["%04X" % w if w else "?" for w in got]))
+        errs.extend(ex.run.problems)
+    report("3.5", name, not errs,
+           "each: challenge, signature by the bench key, result 'ok', its word in exactly one reply to the drive; "
+           "signature check took %s ms. %s" % (VERIFY_MS, summarize(errs)))
+
+
+def t3_5b(br, a):
+    br.jumper(True)
+    br.sleep(0.2)
+    acts = list(range(8)) + [8, 9, 0x80, 0xFF]
+    words = []
+    problems = []
+    for status in (0x0002, 0x0040):
+        run = execute(br, command_cycles(acts, status))
+        words += reply_words(run)
+        problems += run.problems
+    ok = len(words) == 2 * (3 * len(acts) + 2) and all(w == 0x1000 for w in words) and not problems
+    report("3.5b", "Jumper closed: unsigned commands do nothing", ok,
+           "%d upstream-style command frames (door closed and 'opening'): %d replies, all 00 10: %s. %s"
+           % (2 * len(acts), len(words), all(w == 0x1000 for w in words), summarize(problems)))
 
 
 def t3_6(br, a):
+    name = "Signed commands that must be refused"
+    if not need_key("3.6", name):
+        return
     br.jumper(True)
     br.sleep(0.2)
-    w_stopped = reply_words(execute(br, command_cycles([6, 7], 0x0002)))
-    w_open = reply_words(execute(br, command_cycles([6, 7], 0x0001)))
-    w_opening = reply_words(execute(br, command_cycles([6, 7], 0x0040)))
-    w_closing = reply_words(execute(br, command_cycles([6, 7], 0x0060)))
-    ok = all(w == 0x1000 for w in w_stopped + w_open) and len(w_stopped) == 8 \
-        and [w for w in w_opening if w != 0x1000] == [0x1004, 0x10FF] \
-        and [w for w in w_closing if w != 0x1000] == [0x1004, 0x10FF]
-    report("3.6", "Soft stop while stopped, then while moving", ok,
-           "closed/open door: ignored (all 00 10); opening and closing: 1004 and 10FF delivered once each")
+    errs = []
+    seen = []
+
+    def attempt(label, want, fn):
+        ex = Exchange(br)
+        ccode, nonce = ex.challenge()
+        code = fn(ex, nonce) if ccode == 0 else None
+        words = ex.finish()
+        seen.append("%s: %s" % (label, code_name(code)))
+        if code != want or any(w != 0x1000 for w in words):
+            errs.append("%s: got %s, want %s, words %r" % (label, code_name(code), AUTH_CODES[want], set(words)))
+        return ex, nonce
+
+    def flipped(ex, nonce):
+        sig = bytearray(p256.sign_command(BENCH_KEY, nonce, 1, BENCH_SLOT))
+        sig[40] ^= 0x04
+        return ex.signed(nonce, 1, sig=bytes(sig))
+
+    attempt("one bit of the signature flipped", 1, flipped)
+    attempt("signed 'close', sent as 'open'", 1, lambda ex, n: ex.signed(n, 1, sign_as=2))
+    stranger = p256.new_private_key()
+    attempt("a key the Pico does not know", 1,
+            lambda ex, n: ex.signed(n, 1, sig=p256.sign_command(stranger, n, 1, BENCH_SLOT)))
+    attempt("a slot without a key", 3, lambda ex, n: ex.signed(n, 1, slot=199))
+    attempt("command 5 (impulse), correctly signed", 4, lambda ex, n: ex.signed(n, 5))
+    attempt("signature for another challenge", 2, lambda ex, n: ex.signed(bytes(16), 1))
+
+    # replay: a good frame works once
+    ex = Exchange(br)
+    _, nonce = ex.challenge()
+    sig = p256.sign_command(BENCH_KEY, nonce, 1, BENCH_SLOT)
+    first = ex.signed(nonce, 1, sig=sig)
+    ex.pump(br.now() + 300000)
+    second = ex.signed(nonce, 1, sig=sig)
+    words = ex.finish()
+    seen.append("replay: %s then %s" % (code_name(first), code_name(second)))
+    if first != 0 or second != 2 or [w for w in words if w != 0x1000] != [0x1001]:
+        errs.append("replay: %s, %s, words %r" % (code_name(first), code_name(second), words))
+    report("3.6", name, not errs, "%s; no command word in any reply. %s" % ("; ".join(seen), summarize(errs)))
 
 
 def t3_7(br, a):
+    name = "Verified command not fetched for 2.5 s"
+    if not need_key("3.7", name):
+        return
     br.jumper(True)
     br.sleep(0.2)
-    sends = cycles(4, 50) + cycles(52, 50, request=False, start_us=200000) + cycles(6, 50, start_us=2800000)
-    sends.append((250000, CH_ESP, esp_command(1), 0))
-    run = execute(br, sends)
-    words = reply_words(run)
-    # control: the same without the long wait is delivered
-    sends = cycles(4, 50) + cycles(30, 50, request=False, start_us=200000) + cycles(6, 50, start_us=1700000)
-    sends.append((250000, CH_ESP, esp_command(1), 0))
-    control = reply_words(execute(br, sends))
-    ok = len(words) == 10 and all(w == 0x1000 for w in words) and control.count(0x1001) == 1 and not run.problems
-    report("3.7", "Command not fetched for 2.5 s", ok,
-           "'open' sent, no status request for 2.55 s: reply 00 10 (expired). "
-           "Control with 1.45 s: delivered (%s). %s" % (control.count(0x1001) == 1, summarize(run.problems)))
+    res = []
+    for wait_s in (2.5, 1.2):  # the second one is the control: fetched in time
+        ex = Exchange(br)
+        _, nonce = ex.challenge()
+        ex.requests = False
+        ex.pump(br.now() + 400000)  # the status requests already queued run out
+        code = ex.signed(nonce, 1)
+        ex.pump(br.now() + wait_s * 1e6)
+        ex.requests = True
+        words = ex.finish(0.5)
+        res.append((code, [w for w in words if w != 0x1000]))
+    ok = res[0] == (0, []) and res[1] == (0, [0x1001])
+    report("3.7", name, ok,
+           "'open' verified, broadcasts only for 2.5 s: expired, replies 00 10 (%s). Control with 1.2 s: delivered (%s)"
+           % (res[0] == (0, []), res[1] == (0, [0x1001])))
 
 
 def t3_8(br, a):
+    name = "Signed command while the bus is silent"
+    if not need_key("3.8", name):
+        return
     br.jumper(True)
     br.sleep(0.2)
-    sends = cycles(4, 50) + cycles(6, 50, start_us=4400000)
-    sends.append((4300000, CH_ESP, esp_command(1), 0))
-    run = execute(br, sends)
-    words = reply_words(run)
-    ok = len(words) == 10 and all(w == 0x1000 for w in words) and not run.problems
-    report("3.8", "Command while the bus is silent", ok,
-           "bus silent for 4.2 s, 'open' sent, bus resumes 100 ms later: all replies 00 10. %s"
-           % summarize(run.problems))
+    ex = Exchange(br)
+    _, nonce = ex.challenge()
+    ex.polling = False
+    ex.pump(br.now() + 4200000)
+    code = ex.signed(nonce, 1)
+    ex.polling = True
+    words = ex.finish(0.5)
+    ok = code == 5 and all(w == 0x1000 for w in words) and len(words) >= 5
+    report("3.8", name, ok,
+           "bus silent for 4.2 s, then a correctly signed 'open': result '%s' (want bus_down); "
+           "all replies after the bus resumed 00 10: %s" % (code_name(code), all(w == 0x1000 for w in words)))
 
 
 def t3_9(br, a):
+    name = "20 signed commands in a row"
+    if not need_key("3.9", name):
+        return
     br.jumper(True)
     br.sleep(0.2)
-    n = 1000
-    acts = [1, 2, 4, 3, 5]
-    sends = cycles(n * 4 + 4, 50)
+    ex = Exchange(br)
     expected = []
-    for k in range(n):
-        act = acts[k % len(acts)]
-        expected.append(ACTION_WORD[act])
-        sends.append((100000 + k * 200000 + 20000, CH_ESP, esp_command(act), 0))
-    run = execute(br, sends)
-    words = reply_words(run)
+    codes = []
+    for k in range(20):
+        cmd = 1 + (k & 1)
+        ccode, nonce = ex.challenge()
+        codes.append(ex.signed(nonce, cmd) if ccode == 0 else None)
+        expected.append(WORD_OF[cmd])
+        ex.pump(br.now() + 150000)
+    words = ex.finish()
     got = [w for w in words if w != 0x1000]
-    ok = got == expected and len(words) == n * 4 + 4 and not run.problems
-    report("3.9", "1000 commands at 5 per second", ok,
-           "%d commands sent, %d command words in %d replies, order and values identical: %s. %s"
-           % (n, len(got), len(words), got == expected, summarize(run.problems)))
+    ok = got == expected and all(c == 0 for c in codes) and not ex.run.problems
+    report("3.9", name, ok,
+           "%d of 20 results 'ok'; %d command words in %d replies, order and values identical: %s. %s"
+           % (sum(1 for c in codes if c == 0), len(got), len(words), got == expected, summarize(ex.run.problems)))
 
 
 def t3_10(br, a):
+    name = "60 s of random bytes into GP5, jumper closed"
+    if not need_key("3.10", name):
+        return
     br.jumper(True)
     br.sleep(0.2)
     br.capture(0x1B)  # do not record the noise on the ESP line
@@ -959,36 +1214,68 @@ def t3_10(br, a):
     br.capture(0x1F)
     words = reply_words(run)
     # the link must still work afterwards
-    after = reply_words(execute(br, command_cycles([1], 0x0002)))
-    ok = len(words) == 1200 and all(w == 0x1000 for w in words) and after.count(0x1001) == 1 and not run.problems
-    report("3.10", "60 s of random bytes into GP5, jumper closed", ok,
-           "%d replies during the noise, all 00 10: %s; a real command afterwards is delivered: %s. %s"
-           % (len(words), all(w == 0x1000 for w in words), after.count(0x1001) == 1, summarize(run.problems)))
+    ex = Exchange(br)
+    ccode, nonce = ex.challenge()
+    code = ex.signed(nonce, 1) if ccode == 0 else None
+    after = ex.finish()
+    ok = len(words) == 1200 and all(w == 0x1000 for w in words) and code == 0 and after.count(0x1001) == 1 \
+        and not run.problems
+    report("3.10", name, ok,
+           "%d replies during the noise, all 00 10: %s; a signed command afterwards: %s, delivered: %s. %s"
+           % (len(words), all(w == 0x1000 for w in words), code_name(code), after.count(0x1001) == 1,
+              summarize(run.problems)))
 
 
 def t3_11(br, a):
+    name = "Jumper opened while a verified command is pending"
+    if not need_key("3.11", name):
+        return
     br.jumper(True)
     br.sleep(0.2)
-    sends = cycles(4, 50) + cycles(8, 50, request=False, start_us=200000) + cycles(4, 50, start_us=600000)
-    sends.append((250000, CH_ESP, esp_command(1), 0))
-    br.sleep(0.02)
-    br.flush()
-    run = Run()
-    t0 = run.t0 = br.now() + 60000
-    for s in sorted(sends, key=lambda s: s[0])[:40]:
-        br.send(s[1], s[2], t0 + s[0], s[3])
-    br.wait_until(t0 + 350000)
-    br.jumper(False)  # 100 ms after the command, 250 ms before the next request
-    br.wait_until(t0 + 1000000)
-    for ch in range(4):
-        run.frames[ch] = br.take(ch)
-    words = reply_words(run)
+    ex = Exchange(br)
+    _, nonce = ex.challenge()
+    ex.requests = False
+    ex.pump(br.now() + 400000)
+    code = ex.signed(nonce, 1)
+    br.jumper(False)  # the command is verified and waits for the drive's next request
+    ex.pump(br.now() + 300000)
+    ex.requests = True
+    words = ex.finish(0.5)
     br.jumper(True)
     br.sleep(0.2)
-    ok = len(words) == 8 and all(w == 0x1000 for w in words)
-    report("3.11", "Jumper opened while a command is pending", ok,
-           "'open' pending, jumper opened 100 ms later, next status request 250 ms after that: replies %s"
-           % " ".join("%04X" % w if w is not None else "?" for w in words))
+    ok = code == 0 and len(words) >= 5 and all(w == 0x1000 for w in words)
+    report("3.11", name, ok,
+           "'open' verified (%s), jumper opened before the drive asked: replies %s"
+           % (code_name(code), " ".join("%04X" % w if w is not None else "?" for w in words[:8])))
+
+
+def t4_verify(br, a):
+    name = "Replies to the drive while core 1 checks a signature"
+    if not need_key("4.4", name):
+        return
+    br.jumper(True)
+    br.sleep(0.2)
+    # ten more checks (five good, five bad signatures) at a 20 ms poll... the
+    # Exchange polls at 50 ms; what counts is that every request inside a
+    # check window is answered, and when.
+    for k in range(10):
+        ex = Exchange(br)
+        ccode, nonce = ex.challenge()
+        if ccode == 0:
+            if k & 1:
+                sig = bytearray(p256.sign_command(BENCH_KEY, nonce, 2, BENCH_SLOT))
+                sig[3] ^= 1
+                ex.signed(nonce, 2, sig=bytes(sig))
+            else:
+                ex.signed(nonce, 2)
+        ex.finish(0.2)
+    t = VERIFY_TIMING
+    ok = t.delay.n >= 30 and not VERIFY_ERRORS and t.delay.lo >= 2700 and t.delay.hi <= 3300 \
+        and (t.brk.n == 0 or (t.brk.lo >= 833 * 0.9 and t.brk.hi <= 833 * 1.1))
+    report("4.4", name, ok,
+           "%d requests fell into a signature check (%s ms each): all answered correctly: %s; "
+           "delay after the request %s (limit 3000 +- 300); break %s. %s"
+           % (t.delay.n, VERIFY_MS, not VERIFY_ERRORS, t.delay, t.brk, summarize(VERIFY_ERRORS)))
 
 
 # ------------------------------------------------------------------- tier 4
@@ -1001,10 +1288,19 @@ def t4_loop(br, a):
         sends.append((100000 + k * 200000 + 2000, CH_ESP, esp_command(4), 0))
     run = execute(br, sends)
     good, err = check_replies(run, lambda d, i: None, timing=False)
+    checks = 0
+    if BENCH_KEY is not None:  # and with signed commands going through
+        for cmd in (1, 2, 1):
+            ex = Exchange(br)
+            ccode, nonce = ex.challenge()
+            if ccode == 0 and ex.signed(nonce, cmd) == 0:
+                checks += 1
+            ex.finish(0.2)
     inf = br.info()
-    ok = inf["loop_max_us"] < 5000 and 0 < inf["loop_max_us"]
+    ok = inf["loop_max_us"] < 5000 and 0 < inf["loop_max_us"] and (BENCH_KEY is None or checks == 3)
     report("4.3", "Longest main-loop pass", ok,
-           "%d us over 400 cycles at 20 ms with commands and status frames (limit 5000)" % inf["loop_max_us"])
+           "%d us over 400 cycles at 20 ms with ESP frames and status frames, and %d signed commands (limit 5000)"
+           % (inf["loop_max_us"], checks))
 
 
 def boot_analysis(br, label):
@@ -1158,9 +1454,9 @@ def listen(br, seconds):
 
 TESTS = [
     ("2.1", t2_1), ("2.2", t2_2), ("2.3", t2_3), ("2.4", t2_4), ("2.5", t2_5), ("2.7", t2_7),
-    ("3.1", t3_1), ("3.2", t3_2), ("3.3", t3_3), ("3.4", t3_4), ("3.5", t3_5), ("3.6", t3_6),
-    ("3.7", t3_7), ("3.8", t3_8), ("3.11", t3_11), ("3.9", t3_9), ("3.10", t3_10),
-    ("4.3", t4_loop), ("2.6", t2_6), ("4.1", t4_timing), ("4.5", t4_watchdog),
+    ("3.1", t3_1), ("3.2", t3_2), ("3.3", t3_3), ("3.4", t3_4), ("3.5", t3_5), ("3.5b", t3_5b),
+    ("3.6", t3_6), ("3.7", t3_7), ("3.8", t3_8), ("3.11", t3_11), ("3.9", t3_9), ("3.10", t3_10),
+    ("4.3", t4_loop), ("4.4", t4_verify), ("2.6", t2_6), ("4.1", t4_timing), ("4.5", t4_watchdog),
 ]
 
 
@@ -1174,7 +1470,16 @@ def main():
     ap.add_argument("--json", help="write the results to this file")
     ap.add_argument("--listen", type=float, metavar="SECONDS",
                     help="only listen on the firmware's own pins (real bus on GP1); sends nothing")
+    ap.add_argument("--make-key", action="store_true",
+                    help="create the bench key (bench.key, include/bench_key.h) and exit")
     a = ap.parse_args()
+    if a.make_key:
+        make_bench_key()
+        return 0
+    if serial is None:
+        sys.exit("pyserial is missing: run this with ~/.platformio/penv/bin/python")
+    global BENCH_KEY
+    BENCH_KEY = load_bench_key()
     a.periods = [int(x) for x in a.periods.split(",")]
     only = set(a.only.split(",")) if a.only else None
     skip = set(x for x in a.skip.split(",") if x)
@@ -1183,6 +1488,12 @@ def main():
     inf = br.boot_info
     print("bridge v%d on %s, Pico time %.1f s, CMD_EN pin reads %d"
           % (inf["version"], br.ser.port, inf["now"] / 1e6, inf["cmd_en_pin"]))
+    if inf["version"] < 2:
+        print("This bench build is older than the tool: flash it again (tools/flash.sh bench).")
+        br.close()
+        return 2
+    if BENCH_KEY is None and not a.listen:
+        print("No bench key: the signed-command tests will fail. See --make-key.")
     boot = boot_analysis(br, "last reset")
     if boot:
         print("boot capture: first reply %.1f ms after the timer started (%d/%d requests answered)"

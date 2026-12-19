@@ -30,6 +30,19 @@ constexpr uint32_t ESP_FRAME_GAP_US = 20000;          // gap inside a frame rese
 constexpr uint32_t CMD_EXPIRY_US = 2000000;           // undelivered command is dropped
 constexpr uint32_t CMD_EN_DEBOUNCE_US = 50000;        // jumper must be stable this long
 
+// ----------------------------------------------------------- signed commands
+// A challenge can be answered this long after it was issued. It covers the
+// way to the phone and back (Home Assistant, Nabu Casa, mobile network).
+constexpr uint32_t CHALLENGE_LIFETIME_US = 30000000;
+// Core 1 must deliver its verdict on a signature within this time. A
+// verification takes a fraction of a second.
+constexpr uint32_t VERIFY_TIMEOUT_US = 3000000;
+// Random number source (core 1): raw oscillator bits mixed in before the
+// first nonce, and before every further one; time between two samples.
+constexpr unsigned ENTROPY_BOOT_BITS = 4096;
+constexpr unsigned ENTROPY_NONCE_BITS = 256;
+constexpr uint32_t ENTROPY_SAMPLE_GAP_US = 10;
+
 // ------------------------------------------------------------------ watchdog
 constexpr uint32_t WATCHDOG_MS = 250;
 

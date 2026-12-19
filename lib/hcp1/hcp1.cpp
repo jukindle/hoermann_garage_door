@@ -1,5 +1,7 @@
 #include "hcp1.h"
 
+#include <string.h>
+
 namespace hcp1 {
 
 uint8_t crc8(const uint8_t* p, size_t n) {
@@ -44,6 +46,35 @@ size_t build_esp_status_frame(uint16_t status, uint8_t out[ESP_STATUS_FRAME_LEN]
   out[4] = (uint8_t)(status >> 8);
   out[5] = (uint8_t)(out[0] + out[1] + out[2] + out[3] + out[4]);
   return ESP_STATUS_FRAME_LEN;
+}
+
+static uint8_t sum8(const uint8_t* p, size_t n) {
+  uint8_t sum = 0;
+  while (n--) sum = (uint8_t)(sum + *p++);
+  return sum;
+}
+
+size_t build_esp_challenge_frame(AuthCode code, const uint8_t nonce[NONCE_LEN],
+                                 uint8_t out[ESP_CHALLENGE_FRAME_LEN]) {
+  out[0] = ESP_SYNC;
+  out[1] = ESP_CMD_CHALLENGE;
+  out[2] = (uint8_t)(2 + NONCE_LEN);
+  out[3] = (uint8_t)code;
+  memcpy(&out[4], nonce, NONCE_LEN);
+  out[4 + NONCE_LEN] = (uint8_t)(CHALLENGE_LIFETIME_US / 1000000);
+  out[5 + NONCE_LEN] = sum8(out, 5 + NONCE_LEN);
+  return ESP_CHALLENGE_FRAME_LEN;
+}
+
+size_t build_esp_result_frame(AuthCode code, const uint8_t tag[RESULT_TAG_LEN],
+                              uint8_t out[ESP_RESULT_FRAME_LEN]) {
+  out[0] = ESP_SYNC;
+  out[1] = ESP_CMD_SIGNED;
+  out[2] = (uint8_t)(1 + RESULT_TAG_LEN);
+  out[3] = (uint8_t)code;
+  memcpy(&out[4], tag, RESULT_TAG_LEN);
+  out[4 + RESULT_TAG_LEN] = sum8(out, 4 + RESULT_TAG_LEN);
+  return ESP_RESULT_FRAME_LEN;
 }
 
 // ------------------------------------------------------------------ BusMatcher
@@ -100,7 +131,7 @@ bool EspDecoder::push(uint8_t b, uint64_t now_us, EspFrame& out) {
     return false;
   }
   if (pos_ == 2) {
-    if (b >= 16) {
+    if (b > ESP_RX_DATA_MAX) {
       pos_ = 0;
       return false;
     }
@@ -218,8 +249,100 @@ void Controller::on_esp_byte(uint8_t b, uint64_t now_us) {
   }
   EspFrame f;
   if (!esp_.push(b, now_us, f)) return;
-  if (f.cmd != ESP_CMD_ACTION || f.len != 1) return;
-  gate_.submit(f.data[0], cmd_en_.state(), bus_alive(now_us), status_, now_us);
+  if (f.cmd == ESP_CMD_CHALLENGE && f.len == 0) {
+    on_challenge_request(now_us);
+  } else if (f.cmd == ESP_CMD_SIGNED && f.len == ESP_SIGNED_DATA_LEN) {
+    on_signed_command(f, now_us);
+  }
+  // Everything else is ignored. In particular there is no frame that moves
+  // the door without a signature.
+}
+
+// A new challenge replaces the one before it. Asking costs nothing and proves
+// nothing, so anybody on the link may ask.
+void Controller::on_challenge_request(uint64_t now_us) {
+  static const uint8_t zero[NONCE_LEN] = {};
+  AuthCode code = AuthCode::Ok;
+  uint8_t nonce[NONCE_LEN];
+  if (auth_ == AuthState::Verifying) {
+    code = AuthCode::Busy;
+  } else if (!crypto_ || !crypto_->take_nonce(nonce)) {
+    code = AuthCode::NotReady;  // a challenge that is still live stays live
+  } else {
+    memcpy(nonce_, nonce, NONCE_LEN);
+    issued_us_ = now_us;
+    auth_ = AuthState::Issued;
+  }
+  build_esp_challenge_frame(code, code == AuthCode::Ok ? nonce_ : zero, tx_challenge_);
+  tx_challenge_pending_ = true;
+}
+
+void Controller::on_signed_command(const EspFrame& f, uint64_t now_us) {
+  const uint8_t* nonce = &f.data[0];
+  const uint8_t key_slot = f.data[NONCE_LEN];
+  const uint8_t command = f.data[NONCE_LEN + 1];
+  const uint8_t* sig = &f.data[NONCE_LEN + 2];
+
+  if (auth_ == AuthState::Verifying) {
+    queue_result(AuthCode::Busy, nonce);
+    return;
+  }
+  if (auth_ == AuthState::Issued && elapsed_us(now_us, issued_us_) > CHALLENGE_LIFETIME_US) {
+    auth_ = AuthState::Idle;
+  }
+  // A frame for another nonce leaves the live challenge alone: the phone that
+  // holds it can still use it.
+  if (auth_ != AuthState::Issued || memcmp(nonce, nonce_, NONCE_LEN) != 0) {
+    queue_result(AuthCode::NoChallenge, nonce);
+    return;
+  }
+  // From here on the challenge is used up, whatever the outcome.
+  auth_ = AuthState::Idle;
+  if (command != SIGNED_CMD_OPEN && command != SIGNED_CMD_CLOSE) {
+    queue_result(AuthCode::BadCommand, nonce);
+    return;
+  }
+  if (!bus_alive(now_us)) {
+    queue_result(AuthCode::BusDown, nonce);
+    return;
+  }
+  VerifyJob job;
+  memcpy(job.nonce, nonce_, NONCE_LEN);
+  job.key_slot = key_slot;
+  job.command = command;
+  memcpy(job.sig, sig, SIG_LEN);
+  if (!crypto_ || !crypto_->start_verify(job)) {
+    queue_result(AuthCode::Busy, nonce);
+    return;
+  }
+  verify_command_ = command;
+  verify_start_us_ = now_us;
+  auth_ = AuthState::Verifying;
+}
+
+void Controller::queue_result(AuthCode code, const uint8_t tag[RESULT_TAG_LEN]) {
+  build_esp_result_frame(code, tag, tx_result_);
+  tx_result_pending_ = true;
+}
+
+void Controller::auth_reset() {
+  auth_ = AuthState::Idle;
+  tx_challenge_pending_ = false;
+  tx_result_pending_ = false;
+}
+
+size_t Controller::poll_auth_frame(uint8_t out[ESP_TX_FRAME_MAX]) {
+  if (tx_result_pending_) {
+    tx_result_pending_ = false;
+    memcpy(out, tx_result_, ESP_RESULT_FRAME_LEN);
+    return ESP_RESULT_FRAME_LEN;
+  }
+  if (tx_challenge_pending_) {
+    tx_challenge_pending_ = false;
+    memcpy(out, tx_challenge_, ESP_CHALLENGE_FRAME_LEN);
+    return ESP_CHALLENGE_FRAME_LEN;
+  }
+  return 0;
 }
 
 bool Controller::poll_status_frame(uint64_t now_us, uint8_t out[ESP_STATUS_FRAME_LEN]) {
@@ -240,8 +363,39 @@ bool Controller::poll_status_frame(uint64_t now_us, uint8_t out[ESP_STATUS_FRAME
 
 void Controller::tick(bool cmd_en_raw, uint64_t now_us) {
   cmd_en_.update(cmd_en_raw, now_us);
-  if (!cmd_en_.state()) esp_.reset();
+  if (!cmd_en_.state()) {  // jumper open: forget everything that is under way
+    esp_.reset();
+    auth_reset();
+  }
   gate_.service(cmd_en_.state(), now_us);
+
+  if (auth_ == AuthState::Issued && elapsed_us(now_us, issued_us_) > CHALLENGE_LIFETIME_US) {
+    auth_ = AuthState::Idle;
+  }
+  if (auth_ != AuthState::Verifying) return;
+  // The verdict of core 1. Only "Valid" reaches the gate, and the gate still
+  // applies its own rules (jumper, live bus, expiry).
+  AuthCode code;
+  switch (crypto_->poll_verify()) {
+    case Verdict::Valid:
+      code = gate_.submit(verify_command_, cmd_en_.state(), bus_alive(now_us), status_, now_us)
+                 ? AuthCode::Ok
+                 : AuthCode::BusDown;
+      break;
+    case Verdict::Invalid:
+      code = AuthCode::BadSignature;
+      break;
+    case Verdict::NoKey:
+      code = AuthCode::UnknownKey;
+      break;
+    case Verdict::Pending:
+    default:
+      if (elapsed_us(now_us, verify_start_us_) <= VERIFY_TIMEOUT_US) return;
+      code = AuthCode::NotReady;
+      break;
+  }
+  auth_ = AuthState::Idle;
+  queue_result(code, nonce_);
 }
 
 }  // namespace hcp1

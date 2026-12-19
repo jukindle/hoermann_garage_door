@@ -31,11 +31,13 @@
 #include "hardware/structs/sio.h"
 #include "hardware/timer.h"
 #include "hardware/watchdog.h"
+#include "hw.h"
 #include "pico/platform.h"
+#include "pico/time.h"
 
 namespace {
 
-constexpr uint8_t BRIDGE_VERSION = 1;
+constexpr uint8_t BRIDGE_VERSION = 2;  // 2: sends go on during a signature check
 
 enum : uint8_t {
   CMD_INFO = 1,     // flags(bit0: reset loop maximum)
@@ -193,6 +195,17 @@ void run_queue() {
   }
   for (uint8_t i = 0; i < best->len; i++) pio_sm_put_blocking(pio0, best->ch, best->data[i]);
   best->used = false;
+}
+
+// The signature check shares this core in the bench build and keeps loop1
+// busy for a few hundred ms. Meanwhile a 1 kHz timer interrupt on this core
+// runs the send queue, so the simulated drive keeps polling and the replies
+// of core 0 can be measured while core 1 is at full load.
+volatile bool worker_busy = false;
+repeating_timer_t queue_timer;
+bool queue_timer_cb(repeating_timer_t*) {
+  if (worker_busy) run_queue();
+  return true;
 }
 
 // ---- noise
@@ -417,8 +430,13 @@ void setup1() {
   pio_uart_tx_init(1, PIN_BENCH_ESP_TX, offset, ESP_BAUD);
 
   irq_set_exclusive_handler(IO_IRQ_BANK0, edge_isr);
+  irq_set_priority(IO_IRQ_BANK0, 0x40);  // edge timestamps come before the queue timer
   set_capture_mask(0x1F);
   irq_set_enabled(IO_IRQ_BANK0, true);
+
+  // Created here, so its interrupt runs on this core.
+  alarm_pool_t* pool = alarm_pool_create_with_unused_hardware_alarm(4);
+  alarm_pool_add_repeating_timer_us(pool, -1000, queue_timer_cb, nullptr, &queue_timer);
 
   // Boot burst: poll the firmware right from the start, so the time from
   // reset to its first reply can be read from the capture later (T5). The
@@ -444,6 +462,9 @@ void loop1() {
   run_noise();
   poll_commands();
   stream_out();
+  worker_busy = true;  // from here the timer interrupt runs the send queue
+  auth_worker_step();
+  worker_busy = false;
 }
 
 #endif  // BENCH_BRIDGE

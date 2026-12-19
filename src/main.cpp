@@ -4,6 +4,10 @@
 // ESP32 over a plain UART. All protocol logic is in lib/hcp1; this file only
 // moves bytes and time between the hardware and hcp1::Controller.
 //
+// Open and close commands come from the ESP32 too, but only with a signature
+// of an authorised phone. Checking it is slow and runs on core 1
+// (auth_worker.cpp); this loop only passes the bytes on and asks for the verdict.
+//
 // There is deliberately nothing here that could change the firmware or its
 // behaviour at run time (S7): no flash writes, no settings, no bootloader
 // entry, no debug commands.
@@ -16,7 +20,7 @@
 #include "hcp1.h"
 #include "hw.h"
 
-static hcp1::Controller ctrl;
+static hcp1::Controller ctrl(auth_port());
 
 static void pins_init() {
   // Wireless chip (Pico W): hold its power enable low, forever.
@@ -81,7 +85,7 @@ void loop() {
   gpio_put(PIN_STATUS_LED, ctrl.bus_alive(now));
 
   // 4. Bytes from the ESP. Always drained; the controller discards them while
-  //    the jumper is open.
+  //    the jumper is open. At most one FIFO's worth per pass.
   for (int n = 0; n < 32; n++) {
     const int rx = esp_link_read();
     if (rx == ESP_RX_NONE) break;
@@ -92,9 +96,11 @@ void loop() {
     }
   }
 
-  // 5. Status frame to the ESP.
+  // 5. One frame to the ESP: the door status first, then answers to the phone.
   if (esp_link_tx_idle()) {
-    uint8_t frame[hcp1::ESP_STATUS_FRAME_LEN];
-    if (ctrl.poll_status_frame(now, frame)) esp_link_write(frame, sizeof frame);
+    uint8_t frame[hcp1::ESP_TX_FRAME_MAX];
+    const size_t len = ctrl.poll_status_frame(now, frame) ? hcp1::ESP_STATUS_FRAME_LEN
+                                                           : ctrl.poll_auth_frame(frame);
+    if (len) esp_link_write(frame, len);
   }
 }

@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "hardware/timer.h"
+#include "hcp1.h"
 
 // 64-bit microseconds since boot. Inline so the receive interrupt needs no call
 // into flash.
@@ -31,3 +32,9 @@ constexpr int ESP_RX_ERROR = -2;  // framing/parity/break/overrun: byte dropped
 int esp_link_read();              // byte 0..255, or one of the above
 bool esp_link_tx_idle();
 void esp_link_write(const uint8_t* data, size_t len);  // only when esp_link_tx_idle()
+
+// ---- signed commands (core 1, src/auth_worker.cpp)
+// The controller's view of core 1. Its functions return at once.
+hcp1::CryptoPort* auth_port();
+// Body of core 1, called in an endless loop there.
+void auth_worker_step();

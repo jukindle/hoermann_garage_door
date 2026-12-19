@@ -5,3 +5,9 @@ bench_results.json
 secrets.yaml
 .esphome/
 .vscode/
+authorized_keys.txt
+include/authorized_keys.h
+*.key.pem
+include/bench_key.h
+bench.key
+*.key

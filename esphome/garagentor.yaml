@@ -1,16 +1,23 @@
-# Garagentor: read-only ESPHome config for the two-MCU setup.
-# The ESP32 only listens to the bus MCU (Pico). No cover, no buttons: Home
-# Assistant cannot even try to send a command.
+# Garagentor: ESPHome config for the two-MCU setup.
+#
+# The ESP32 reads the door status from the bus MCU (Pico) and carries signed
+# open/close commands from the phones to it. It has no cover and no buttons:
+# neither this device nor Home Assistant can move the door. Only a phone whose
+# public key is in the Pico's firmware can, and the Pico checks that itself.
 #
 # Compile only:   esphome compile esphome/garagentor.yaml
-# Do NOT upload to the production device before the Pico is installed.
 esphome:
   name: garagentor
   friendly_name: Garagentor
 
+# The component is in this repository. When this file is built somewhere else
+# (for example in the ESPHome add-on of Home Assistant), use instead:
+#   - source: github://jukindle/hoermann_garage_door
+#     components: [garagentor_pico]
 external_components:
-  - source: github://14yannick/hoermann_door
-    refresh: 0s
+  - source:
+      type: local
+      path: components
 
 esp32:
   board: esp32dev
@@ -23,6 +30,48 @@ logger:
 api:
   encryption:
     key: !secret garagentor_api_key
+  # What the phone app calls, through Home Assistant:
+  #   esphome.garagentor_get_challenge   -> {ok, challenge, lifetime_s} or {ok: false, error}
+  #   esphome.garagentor_signed_command  -> {result}
+  # See docs/phone-protocol.md.
+  actions:
+    - action: get_challenge
+      supports_response: only
+      then:
+        - lambda: id(pico).request_challenge();
+        - wait_until:
+            condition:
+              lambda: return !id(pico).challenge_pending();
+            timeout: 3s
+        - api.respond:
+            data: !lambda |-
+              if (id(pico).challenge_pending()) {
+                root["ok"] = false;
+                root["error"] = "timeout";
+              } else if (id(pico).challenge_ok()) {
+                root["ok"] = true;
+                root["challenge"] = id(pico).challenge_hex();
+                root["lifetime_s"] = id(pico).challenge_lifetime_s();
+              } else {
+                root["ok"] = false;
+                root["error"] = id(pico).challenge_error();
+              }
+    - action: signed_command
+      variables:
+        challenge: string
+        key_slot: int
+        command: string
+        signature: string
+      supports_response: only
+      then:
+        - lambda: id(pico).submit_command(call_id, challenge, key_slot, command, signature);
+        - wait_until:
+            condition:
+              lambda: return !id(pico).command_pending(call_id);
+            timeout: 8s
+        - api.respond:
+            data: !lambda |-
+              root["result"] = id(pico).command_result(call_id);
 
 ota:
   - platform: esphome
@@ -34,39 +83,40 @@ wifi:
 
 captive_portal:
 
-# GPIO22 <- Pico GP4 (through 1 kOhm).
-# GPIO19 is required by the component but has no wire in the read-only install.
+# GPIO22 <- Pico GP4 (through 1 kOhm): status and answers from the Pico.
+# GPIO19 -> Pico GP5 (through 1 kOhm): challenge requests and signed commands.
 uart:
   id: uart_bus
   rx_pin: GPIO22
   tx_pin: GPIO19
   baud_rate: 19200
 
-uapbridge_pic16:
-  id: garage_door_comp
+garagentor_pico:
+  id: pico
   uart_id: uart_bus
-  pic16_version: 2
 
 text_sensor:
-  - platform: uapbridge
-    id: tor_status
-    name: "Garagentor Status"
+  - platform: garagentor_pico
+    status:
+      id: tor_status
+      name: "Garagentor Status"
+    last_command:
+      name: "Garagentor Letzter Befehl"
 
 binary_sensor:
-  - platform: uapbridge
-    pic16_com:
+  - platform: garagentor_pico
+    link:
       id: bus_mcu_link
       name: "Garagentor Bus-MCU Verbindung"
-    relay_state:
+    relay:
       name: "Garagentor Motor läuft"
-    error_state:
+    error:
       name: "Garagentor Fehler"
-    prewarn_state:
+    prewarn:
       name: "Garagentor Vorwarnung"
 
-  # The upstream component keeps the last door state forever when the Pico
-  # stops sending (bus dead). So the door sensor goes "unknown" as soon as the
-  # link sensor is off, instead of showing a stale "closed".
+  # The door sensor is "unknown" while the Pico is silent, instead of showing a
+  # stale "closed".
   - platform: template
     name: "Garagentor"
     device_class: garage_door

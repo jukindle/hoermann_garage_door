@@ -6,6 +6,8 @@ Firmware for a Raspberry Pi Pico W (RP2040) that sits between a Hörmann garage 
 
 **Status (2026-11-15): release build flashed and running on the real door, read-only wiring** (GP0/GP1 on the RS485 adapter, GP4 to ESP32 GPIO22; GP5 and `CMD_EN` open). The ESP32 runs `esphome/garagentor.yaml` and reported full door cycles to Home Assistant: Opening, Open, Closing, Closed. The loopback bench tiers 2 to 4 were skipped; the real drive was the test signal instead (see "Real door, first run").
 
+**Signed commands (2026-12-18): written, tested on the PC only.** Open and close now need the signature of a phone whose public key is compiled into the firmware; the unsigned command path is gone. The board on the door still runs the firmware of 2026-11-15. Nothing in the section [Signed commands](#signed-commands) has run on a Pico yet.
+
 The radio of the Pico W is never used: the project is built for the plain `pico` board (no wireless driver is linked), and the firmware drives the wireless chip's power-enable pin (GP23) low at start-up.
 
 ## Layout
@@ -13,13 +15,20 @@ The radio of the Pico W is never used: the project is built for the plain `pico`
 | Path | Content |
 | --- | --- |
 | `include/config.h` | Every tunable value and pin |
-| `lib/hcp1/` | Protocol logic without hardware: CRC, bus frame matcher, replies, ESP frames, command gate, `Controller` |
+| `lib/hcp1/` | Protocol logic without hardware: CRC, bus frame matcher, replies, ESP frames, command gate, challenge state, `Controller` |
+| `lib/authcrypto/` | SHA-256, signature check, nonce source. No hardware either |
+| `lib/micro-ecc/` | Pinned copy of micro-ecc v1.2, see `VENDORED.md` there |
 | `src/main.cpp`, `src/bus_uart.cpp`, `src/esp_link.cpp` | Production firmware, core 0 |
+| `src/auth_worker.cpp`, `src/auth_keys.h` | Signature check and random numbers on core 1, key table |
 | `src/bench/` | Bench bridge on core 1, only in the `pico_bench` build |
-| `test/test_hcp1/` | Host tests (tier 1) |
+| `test/test_hcp1/` | Host tests of the protocol and the controller (tier 1) |
+| `test/test_auth/` | Host tests of `lib/authcrypto`, with vectors made by Python and OpenSSL |
+| `test/test_link/` | Host test that compiles the ESPHome component and wires it to the controller |
 | `tools/bench.py` | PC side of the bench bridge, tiers 2 to 4 |
+| `tools/keys.py` | Phones' public keys: `authorized_keys.txt` and `include/authorized_keys.h` |
+| `tools/phone_sim.py`, `tools/p256.py` | A phone on the PC, a mock of Home Assistant plus Pico, plain-Python ECDSA for both |
 | `tools/flash.sh` | Build and flash through the BOOTSEL drive, no root needed |
-| `esphome/garagentor.yaml` | Read-only ESPHome config |
+| `esphome/` | ESPHome config and the `garagentor_pico` component |
 
 ## Commands
 
@@ -33,6 +42,9 @@ If `pio` is not on the `PATH`, a default PlatformIO install has it at `~/.platfo
 | Flash the release build | `tools/flash.sh release`, with BOOTSEL held while plugging in |
 | Bench tests, all | `~/.platformio/penv/bin/python tools/bench.py --json bench_results.json` |
 | Bench tests, quick | `... tools/bench.py --soak-min 1` or `--only 2.1,3.5` |
+| Bench key (once) | `... tools/bench.py --make-key`, then `tools/flash.sh bench` |
+| Phones' keys | `tools/keys.py add NAME KEY`, `list`, `remove SLOT` |
+| Test vectors | `python3 tools/gen_test_vectors.py` (needs the `cryptography` package) |
 | ESPHome check | `esphome compile esphome/garagentor.yaml` (needs a `secrets.yaml`, see `esphome/secrets.example.yaml`) |
 
 `pio run -t upload` needs a udev rule that gives `picotool` USB permission. `tools/flash.sh` copies the UF2 to the `RPI-RP2` drive instead.
@@ -47,8 +59,8 @@ If `pio` is not on the `PATH`, a default PlatformIO install has it at `~/.platfo
 | GP1 (pin 2) | UART0 RX, pull-up | RS485 adapter TXD | Measure the adapter's TXD level first: above 3.6 V it needs a divider (1 kΩ series, 2 kΩ to GND) |
 | GP2 (pin 4) | Driver enable | not connected | High while transmitting; only for transceivers without automatic direction |
 | GP4 (pin 6) | UART1 TX | ESP32 GPIO22 through 1 kΩ | Status frames |
-| GP5 (pin 7) | UART1 RX, pull-up | ESP32 GPIO19 through 1 kΩ | Command frames. Left out for read-only |
-| GP6 (pin 9) | `CMD_EN`, pull-up | Jumper to GND (pin 8) | Left open for read-only. Closed = commands accepted |
+| GP5 (pin 7) | UART1 RX, pull-up | ESP32 GPIO19 through 1 kΩ | Challenge requests and signed commands. Left out for read-only |
+| GP6 (pin 9) | `CMD_EN`, pull-up | Jumper to GND (pin 8) | Left open for read-only. Closed = signed commands accepted |
 | GP15 (pin 20) | Status LED | LED with 330 Ω to GND (pin 18) | On while the drive is broadcasting |
 | VSYS (pin 39) | Power | Shared 5 V rail | Do not plug in USB while the 5 V rail is connected |
 | GND (pin 38) | Ground | Common ground | |
@@ -78,19 +90,80 @@ In the bench build, core 1 runs a bridge. It sends frames as the drive (GP8) and
 
 Core 0 runs the same code as the release build. The only differences are two hook calls per main loop pass (longest-pass measurement, stall request for the watchdog test) and the USB interrupt of the Arduino core.
 
+Core 1 is shared in the bench build: the bridge's loop also calls the signature worker. While a signature is being checked (a few hundred ms), a 1 kHz timer interrupt on core 1 runs the bridge's send queue, so the simulated drive keeps polling. That makes test 4.4 possible: the timing of the replies of core 0 while core 1 is at full load.
+
+The command tests sign with a bench key. `tools/bench.py --make-key` writes `bench.key` (private, stays on the PC) and `include/bench_key.h` (public). The bench build puts that key into slot 200; the release build never includes the file.
+
+## Signed commands
+
+### Division of work
+
+| Where | What | Why there |
+| --- | --- | --- |
+| Core 0, `hcp1::Controller` | Frame decoding, the state of the one live challenge, every rule (lifetime, single use, open and close only, jumper, live bus), the command gate | Microseconds per pass, no waiting. All of it runs in the host tests |
+| Core 1, `auth_worker.cpp` | Random nonces, SHA-256, ECDSA verification | A verification takes a few hundred ms; a nonce about 3 ms |
+| Between them | Two mailboxes, each field with one writer, payload before flag | Core 0 never blocks: it asks and gets "not yet" |
+| ESP32 | Carries hex strings between Home Assistant and the Pico | Holds no key |
+
+Core 0 does not depend on core 1 in any way: when core 1 hangs, the bus goes on and commands are answered "not ready" after 3 s (`VERIFY_TIMEOUT_US`). The watchdog still watches core 0 only.
+
+### Frames on the ESP link
+
+Every frame, both directions: `55 cmd len data[len] chk`, `chk` = 8-bit sum of the bytes before it.
+
+| Direction | cmd | Data | Meaning |
+| --- | --- | --- | --- |
+| Pico → ESP | `00` | lo hi | Door status word (as before) |
+| ESP → Pico | `10` | none | Challenge request |
+| Pico → ESP | `10` | code, nonce[16], lifetime in s | Challenge |
+| ESP → Pico | `11` | nonce[16], key slot, command, signature[64] | Signed command |
+| Pico → ESP | `11` | code, nonce[0..3] | Result |
+
+Codes: 0 ok, 1 bad signature, 2 no challenge, 3 unknown key, 4 bad command, 5 bus down, 6 busy, 7 not ready. The signed message is `"GARAGENTOR-CMD-1"`, nonce, command, key slot (34 bytes), hashed with SHA-256.
+
+The longest frame to the ESP is 22 bytes and is written into the 32-byte transmit FIFO in one go. The status frame always goes first. With the jumper open, the Pico neither parses nor answers anything.
+
+### Rules, in the order the controller applies them
+
+1. A challenge request issues a new nonce and replaces the live challenge. While a signature is being checked it is answered "busy".
+2. A signed command is checked against the live challenge: present, not older than 30 s, same nonce. Otherwise "no challenge", and a live challenge stays live.
+3. From here the challenge is used up, whatever follows.
+4. Command other than open or close: "bad command". Drive silent: "bus down". Neither costs a verification.
+5. Core 1 verifies. Only "valid" is passed to the command gate, which applies its own rules again (jumper, live bus, 2 s expiry).
+
+### Random numbers
+
+The RP2040 has no hardware random number generator. `NonceSource` is a SHA-256 hash chain over raw bits of the ring oscillator (`rosc_hw->randombit`, one sample every 10 µs) and the sample times: 4096 bits before the first nonce, 256 more before each further one. A block of raw bits that looks stuck or strongly biased gets no credit, and without credit no nonce is issued, so a dead oscillator means "not ready" instead of predictable challenges. The nonce and the next pool state are different hashes of the old state.
+
+What unpredictability is for: an attacker who controls the path to the phone and could predict a future challenge could hand it to the phone when the owner opens the door, keep the signature, and use it when the Pico issues that challenge. Quality of the oscillator bits on this board is an open point, see below.
+
+### Keys
+
+`tools/keys.py` keeps `authorized_keys.txt` and writes `include/authorized_keys.h`; both are outside git. Without the header the key table is empty. Keys are checked to be points on the curve by the tool and again at start-up on the chip. Slots keep their numbers when another slot is removed, because the slot number is part of what a phone signs.
+
+### micro-ecc
+
+Version 1.2 (2024-11-13), copied into `lib/micro-ecc`. The upstream repository received a large rewrite in late 2026 (v2.x); that is deliberately not used here. Only `uECC_verify` and `uECC_valid_public_key` are linked into the firmware. Verification handles public data only, so its timing leaks nothing.
+
+### Differences to upstream on the ESP side
+
+The `uapbridge_pic16` component is replaced by `garagentor_pico` in this repository. Status words map to the same state texts in the same order of checks, and the YAML keeps the entity names, so the entities in Home Assistant stay the same. Differences: link timeout 10 s instead of 60 s, no cover, switch, light or button platforms, and the two actions for the phones.
+
 ## Test results
 
 | ID | Test | Result |
 | --- | --- | --- |
-| Tier 1 | Host tests, `pio test -e native` | **Pass.** 28 tests: all vectors of sections 5 and 6, break byte, echo stream, counter wrap, command gate, decoder, 1 million random bytes each into the bus matcher and the ESP decoder |
+| Tier 1 | Host tests, `pio test -e native` | **Pass (2026-12-18).** 55 tests in three programs. `test_hcp1` (38): the bus vectors as before, and for signed commands: both phones open and close, wrong key, wrong command, flipped bits, replay, expiry at 30 s ± 3 ms, newer challenge replaces older, verifier busy or stuck, jumper opened at every stage, drive silent, all 256 unsigned upstream commands ignored, 1 million random bytes with a verifier that accepts everything, 400 good frames with one byte changed. `test_auth` (11): SHA-256 and signatures against Python and OpenSSL, every single-bit flip of a signature and of a key, degenerate signatures, nonce source, health check. `test_link` (6): the ESPHome component's source wired to the controller, a phone signing on top |
 | Build | `-Wall -Wextra` | **Pass.** No warnings in project code, both builds |
 | Tier 2 | Bus side, loopback bench | **Skipped.** Partly replaced by the real-door run below |
-| Tier 3 | ESP link, loopback bench | **Skipped.** The command path has never been exercised on the chip; it is covered by host tests only |
+| Tier 3 | ESP link, loopback bench | **Not run.** `bench.py` was rewritten for signed commands on 2026-12-18 (3.4 to 3.11) without a board at hand; expect to debug the tool on its first run. The command path has never been exercised on the chip |
+| 4.4 | Replies to the drive while core 1 checks a signature | **Not run.** New test, same caveat |
 | Tier 4 | Timing, loopback bench | **Skipped.** Reply delay, break and longest loop pass were measured on the real door; watchdog and reset-to-first-reply were not |
 | 5.1 | Release build does not enumerate on USB | **Pass.** After flashing, the Pico restarted and no USB device appeared (`lsusb`: none) |
 | 5.2 | Release ELF has no USB or wireless symbols | **Pass.** 0 matches for `tud_`, `tusb`, `usbd`, `dcd_`, `cyw43`, `lwip`, `btstack`, `wifi`, `bluetooth`, `SerialUSB`, `reset_usb_boot`, `flash_range` (471 symbols in total) |
 | 5.3 | Release build runs | **Pass.** After the release flash the ESPHome link sensor came back on and Home Assistant recorded a full door cycle |
-| ESPHome | `esphome compile` (2026.10.2, ESP32, esp-idf) | **Pass.** Runs on the installed ESP32 |
+| ESPHome | `esphome compile` (2026.10.2, ESP32, esp-idf) | **Pass** with the `garagentor_pico` component (2026-12-18). Not uploaded: the installed ESP32 still runs the config of 2026-11-15 |
+| Builds | `pio run -e pico_release`, `-e pico_bench` | **Pass**, no warnings. Release: 24.7 kB without keys, 28.8 kB with two |
 
 ### Real door, first run (2026-11-15)
 
@@ -160,5 +233,13 @@ Checked against a local clone. Every constant, frame layout, CRC, checksum, acti
 
 ## Not tested on the chip
 
-- The command path (GP5 and `CMD_EN`). Host tests only.
+- Everything about signed commands: core 1 starting in the release build, the mailboxes between the cores, the oscillator as a random source, micro-ecc's Thumb assembly on the RP2040, the time one verification takes, the ESP link in the direction ESP to Pico, the jumper.
+- Whether the replies to the drive stay at 3.0 ms while core 1 verifies. Both cores share the flash cache and the bus; the expectation is a few microseconds of jitter at most, and bench test 4.4 measures it.
+- The rewritten bench tool itself (`Exchange` in `bench.py`, bridge version 2 with the send queue in a timer interrupt).
 - The watchdog reset and the time from reset to the first reply.
+
+## Order of work for the first run on hardware
+
+1. A spare Pico on USB with the five bench wires. `tools/bench.py --make-key`, `tools/flash.sh bench`, then `tools/bench.py --soak-min 1`. Tests 3.5, 3.6 and 4.4 are the ones that matter for this change.
+2. Look at the raw oscillator bits once (not built in): if 3.5 reports "not ready", the health check refused them.
+3. Only then: keys of the phones, release build on the door's Pico, wire on GP5, jumper, new ESPHome config. First commands with the door in sight.
