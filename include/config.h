@@ -52,7 +52,7 @@ constexpr unsigned PIN_BUS_RX = 1;    // UART0 RX <- RS485 adapter TXD (pull-up)
 constexpr unsigned PIN_BUS_DE = 2;    // driver enable, high while transmitting
 constexpr unsigned PIN_ESP_TX = 4;    // UART1 TX -> ESP32 RX
 constexpr unsigned PIN_ESP_RX = 5;    // UART1 RX <- ESP32 TX (pull-up, S5)
-constexpr unsigned PIN_CMD_EN = 6;    // jumper to GND = commands accepted (pull-up)
+constexpr unsigned PIN_CMD_EN = 6;    // only with USE_CMD_JUMPER=1: jumper to GND = commands accepted (pull-up)
 constexpr unsigned PIN_STATUS_LED = 15;      // high while the bus is alive
 // Pico W only: power enable of the wireless chip. Driven low for good, so the
 // radio stays powered down. (On a plain Pico this is the regulator mode pin

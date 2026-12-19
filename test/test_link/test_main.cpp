@@ -367,9 +367,23 @@ static void test_garbage_in_both_directions() {
   TEST_ASSERT_EQUAL_STRING("ok", w.phone_command(w.julien, 0, "open").c_str());  // still alive
 }
 
+// Found on the door on 2026-12-19: the link sensor went off and on with every
+// status frame, because the time of the frame was read after the time used
+// for the timeout check, and the unsigned difference wrapped around.
+void test_link_sensor_does_not_flap() {
+  World w;
+  w.run(1500);
+  TEST_ASSERT_TRUE(w.link.state);
+  for (int i = 0; i < 30000; i++) {
+    w.step();
+    TEST_ASSERT_TRUE_MESSAGE(w.link.state, "link sensor dropped while status frames arrive");
+  }
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_status_reaches_the_sensors);
+  RUN_TEST(test_link_sensor_does_not_flap);
   RUN_TEST(test_both_phones_open_and_close);
   RUN_TEST(test_everything_else_is_refused);
   RUN_TEST(test_two_calls_at_the_same_time);

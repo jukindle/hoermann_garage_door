@@ -20,6 +20,10 @@
 #include "hcp1.h"
 #include "hw.h"
 
+#ifndef USE_CMD_JUMPER
+#error "Set USE_CMD_JUMPER to 0 or 1 in platformio.ini"
+#endif
+
 static hcp1::Controller ctrl(auth_port());
 
 static void pins_init() {
@@ -80,8 +84,12 @@ void loop() {
     }
   }
 
-  // 3. Jumper, command expiry, LED.
+  // 3. Jumper (if the build has one), command expiry, LED.
+#if USE_CMD_JUMPER
   ctrl.tick(!gpio_get(PIN_CMD_EN), now);
+#else
+  ctrl.tick(true, now);
+#endif
   gpio_put(PIN_STATUS_LED, ctrl.bus_alive(now));
 
   // 4. Bytes from the ESP. Always drained; the controller discards them while

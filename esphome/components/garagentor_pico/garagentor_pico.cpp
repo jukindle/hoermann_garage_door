@@ -79,7 +79,9 @@ void GaragentorPico::loop() {
       this->handle_frame_(this->rx_buf_[1], &this->rx_buf_[3], len);
   }
 
-  if (this->link_ok_ && now - this->last_status_ms_ > this->link_timeout_ms_)
+  // Signed difference: last_status_ms_ is taken inside handle_status_() and can
+  // be a millisecond later than `now`, which was read at the top of loop().
+  if (this->link_ok_ && (int32_t) (now - this->last_status_ms_) > (int32_t) this->link_timeout_ms_)
     this->set_link_(false);
 
   if (this->challenge_pending_ && (int32_t) (now - this->challenge_deadline_ms_) >= 0) {

@@ -143,7 +143,7 @@ The answer arrives after the Pico has checked the signature, typically within on
 | `bad_signature` | The signature does not fit the key in that slot, the challenge and the command | Do not retry. Wrong key slot in the settings, or this phone's key is not (or no longer) in the Pico |
 | `unknown_key` | There is no key in that slot | Do not retry. Wrong slot, or the Pico was not flashed after `keys.py add` |
 | `bus_down` | The drive is not talking to the Pico (drive without power, cable) | Show "door drive not reachable" |
-| `timeout` | The ESP32 got no answer from the Pico (commands are switched off by the jumper at the Pico, wiring, old Pico firmware) | Show "door controller not reachable" |
+| `timeout` | The ESP32 got no answer from the Pico (wiring, old Pico firmware, or commands switched off at the Pico) | Show "door controller not reachable" |
 | `invalid_request` | Malformed fields: wrong lengths, non-hex text, a command other than `open` or `close` | A bug in the app |
 | `bad_command` | The Pico knows only open and close | A bug in the app |
 | HTTP 401 | Wrong or revoked token | Ask for a new token |

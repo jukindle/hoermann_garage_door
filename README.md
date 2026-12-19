@@ -23,7 +23,7 @@ Here the first processor core of the Pico does nothing but the bus. The second c
 ## Status
 
 - **Reading works** and runs on a real door (SupraMatic-type series 3 drive): Opening, Open, Closing, Closed, error and pre-warning arrive in Home Assistant.
-- **Open and close by signed command: written and tested on the PC, not yet on the chip.** 55 tests on the PC pass, including one that runs the ESPHome component against the Pico's protocol code. Nothing of it has run on a Pico or against a drive yet. It stays switched off until you add keys, a wire and a jumper. See [Open and close from a phone](#open-and-close-from-a-phone).
+- **Open and close by signed command: written and tested on the PC, not yet on the chip.** 55 tests on the PC pass, including one that runs the ESPHome component against the Pico's protocol code. Nothing of it has run on a Pico or against a drive yet. It stays switched off until you add keys and a wire. See [Open and close from a phone](#open-and-close-from-a-phone).
 - **Not for series 4 drives.** They use a different protocol (HCP2).
 
 ## What you need
@@ -60,12 +60,13 @@ RJ12 socket of the drive, as documented by the [upstream project](https://github
 | GP2 (pin 4) | Driver enable | Adapter DE, only if it has no automatic direction switching |
 | GP4 (pin 6) | To the ESP32: status, answers | ESP32 GPIO22, through 1 kΩ |
 | GP5 (pin 7) | From the ESP32: signed commands | ESP32 GPIO19, through 1 kΩ. Only for commands |
-| GP6 (pin 9) | Command enable | Jumper to GND (pin 8). Only for commands |
 | GP15 (pin 20) | Status LED | LED and 330 Ω to GND. Optional |
 | VSYS (pin 39) | Power | 5 V |
 | GND (pin 38) | Ground | Common ground of everything |
 
-Without the wire on GP5 and the jumper on GP6 the installation is read-only: the Pico then discards every byte from the ESP32. Pulling the jumper is the switch that turns phone control off.
+Without the wire on GP5 the installation is read-only: nothing from the ESP32 reaches the Pico. Pulling that wire is the switch that turns phone control off.
+
+If you want a separate switch, build with `-DUSE_CMD_JUMPER=1` in `platformio.ini`: commands then also need a jumper from GP6 (pin 9) to GND (pin 8), and with the jumper open the Pico discards every byte from the ESP32.
 
 > [!WARNING]
 > - The Pico's pins take 3.3 V only. Measure the adapter's TXD level before you connect it to GP1. If it is above 3.6 V, add a voltage divider (1 kΩ in series, 2 kΩ to GND).
@@ -176,7 +177,7 @@ The Pico accepts no other command. Upstream's unsigned command frames are ignore
 
 ### Set it up
 
-1. **Wire and jumper:** ESP32 GPIO19 through 1 kΩ to Pico GP5, and a jumper from GP6 to GND.
+1. **Wire:** ESP32 GPIO19 through 1 kΩ to Pico GP5.
 2. **Keys:** in the app, copy the public key. On the PC:
 
    ```bash

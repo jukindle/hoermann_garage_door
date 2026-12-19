@@ -60,7 +60,7 @@ If `pio` is not on the `PATH`, a default PlatformIO install has it at `~/.platfo
 | GP2 (pin 4) | Driver enable | not connected | High while transmitting; only for transceivers without automatic direction |
 | GP4 (pin 6) | UART1 TX | ESP32 GPIO22 through 1 kΩ | Status frames |
 | GP5 (pin 7) | UART1 RX, pull-up | ESP32 GPIO19 through 1 kΩ | Challenge requests and signed commands. Left out for read-only |
-| GP6 (pin 9) | `CMD_EN`, pull-up | Jumper to GND (pin 8) | Left open for read-only. Closed = signed commands accepted |
+| GP6 (pin 9) | `CMD_EN`, pull-up | Not connected | Only read in builds with `-DUSE_CMD_JUMPER=1` (the bench build): jumper to GND (pin 8) = commands accepted. The release build is built with `USE_CMD_JUMPER=0` and ignores the pin |
 | GP15 (pin 20) | Status LED | LED with 330 Ω to GND (pin 18) | On while the drive is broadcasting |
 | VSYS (pin 39) | Power | Shared 5 V rail | Do not plug in USB while the 5 V rail is connected |
 | GND (pin 38) | Ground | Common ground | |
@@ -121,7 +121,7 @@ Every frame, both directions: `55 cmd len data[len] chk`, `chk` = 8-bit sum of t
 
 Codes: 0 ok, 1 bad signature, 2 no challenge, 3 unknown key, 4 bad command, 5 bus down, 6 busy, 7 not ready. The signed message is `"GARAGENTOR-CMD-1"`, nonce, command, key slot (34 bytes), hashed with SHA-256.
 
-The longest frame to the ESP is 22 bytes and is written into the 32-byte transmit FIFO in one go. The status frame always goes first. With the jumper open, the Pico neither parses nor answers anything.
+The longest frame to the ESP is 22 bytes and is written into the 32-byte transmit FIFO in one go. The status frame always goes first. In a build with `USE_CMD_JUMPER=1` and the jumper open, the Pico neither parses nor answers anything. The release build has `USE_CMD_JUMPER=0` since 2026-12-19: the controller is told "jumper closed" all the time, so the wire on GP5 is the only switch. The protection is the signature; the jumper dates from the unsigned commands of the first version.
 
 ### Rules, in the order the controller applies them
 
@@ -242,4 +242,4 @@ Checked against a local clone. Every constant, frame layout, CRC, checksum, acti
 
 1. A spare Pico on USB with the five bench wires. `tools/bench.py --make-key`, `tools/flash.sh bench`, then `tools/bench.py --soak-min 1`. Tests 3.5, 3.6 and 4.4 are the ones that matter for this change.
 2. Look at the raw oscillator bits once (not built in): if 3.5 reports "not ready", the health check refused them.
-3. Only then: keys of the phones, release build on the door's Pico, wire on GP5, jumper, new ESPHome config. First commands with the door in sight.
+3. Only then: keys of the phones, release build on the door's Pico, wire on GP5, new ESPHome config. First commands with the door in sight.
